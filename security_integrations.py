@@ -1,8 +1,12 @@
 import requests
+from sqlalchemy.orm import Session
+from database import get_db
 import logging
 import re
 import warnings
 import json
+from fastapi import APIRouter, Depends
+import crud
 
 # Module for integrations with Coverity and Blackduck security scanning tools
 # Uses credentials and settings from config.py for API access
@@ -13,6 +17,7 @@ except ImportError:
     raise ImportError("The config.py module is required")
 
 warnings.filterwarnings("ignore")
+
 logger = logging.getLogger(__name__)
 proxies = {
     "http": "",
@@ -85,7 +90,8 @@ def get_blackduck_vulnerabilities(blackduck_url):
 
                     if vuln_info["bdsa_id"] is not None:
                         vulnerabilities[bdsa_id] = vuln_info
-        logger.info(f"Found {len(vulnerabilities)} vulnerabiltiies in Blackduck project version")
+
+        logger.info(f"Found {len(vulnerabilities)} vulnerabiltiies in Blackduck project version {version_id}")
 
         return list(vulnerabilities.values())
     except requests.RequestException as req_error:
@@ -117,7 +123,6 @@ def get_blackduck_remediation(upgrade_guidance_url, headers):
     
 def get_blackduck_vuln_details(vuln_url, headers):
     # Fetches detailed Blackduck vulnerability data, including BDSA ID and Severity
-
     try:
         logger.info(f"Fetching detailed vulnerability info from {vuln_url}")
         response = requests.get(vuln_url, headers=headers, verify=False, proxies=proxies)
@@ -135,6 +140,7 @@ def get_blackduck_vuln_details(vuln_url, headers):
 def get_coverity_vulnerabilities(snapshot_id):
     # Retrieve vulnerabilities from Coverity Snapshot
     try:
+        # Build the URL for snapshot details and make the GET request
         base_url = config.coverityBaseUrl 
         snapshot_url = f"{base_url}/api/v2/snapshots/{snapshot_id}"
         headers = {'Authorization': config.coverityBasicAuthString}
@@ -198,3 +204,50 @@ def get_coverity_vulnerabilities(snapshot_id):
     except Exception as e:
         logger.exception("An error occurred while retrieving Coverity vulnerabilities fr snapshot %s: %s", snapshot_id, e)
         return []
+
+router = APIRouter(prefix="/api/blackduck/vulnerabilities")
+@router.put("/update_remediation_status")
+async def update_remediation_status(data: dict, db: Session = Depends(get_db)):
+    bdsa_id = data.get("bdsa_id")
+    remediation_status = data.get("remediationStatus")
+    comment = data.get("comment")
+    application_uuid = data.get("application_uuid")
+    version_id = data.get("version_id")
+    component_name = data.get("component_name")
+    bitbucket_commit_id = data.get("bitbucket_commit_id")
+    blackduck_url = f'{config.blackduckurl}/projects/{application_uuid}/versions/{version_id}/components'
+    snapshot_id = None
+    bearerToken, csrf_token = blackduck_auth()
+    headers = {
+        'Authorization': bearerToken,
+        'X-CSRF-TOKEN': csrf_token
+    }
+    successful_suppressions = 0
+    bom_endpoint = f"{config.blackduck}/projects/{application_uuid}/versions/{version_id}/vulnerability-bom?offawr=0&limit=100&sort=project.name%20ASC"
+    response = requests.get(bom_endpoint, headers=headers, verify=False, proxies=proxies)
+    #Check the response status code
+    if response.status_code == 200:
+        # parse the response json
+        data = response.json()
+        matching_components = [component for component in data["items"] if component["componentName"] == component_name]
+        for component in matching_components:
+            component_url = component["componentVersionOrigin"]
+            component_url_parts = component_url.split('/')
+            indexed = component_url_parts.index('components')
+            extracted_path = '/'.join(component_url_parts[indexed + 1:])
+            url = f'{config.blackduckurl}/projects/{application_uuid}/versions/{version_id}/components/{extracted_path}/vulnerabilities/{bdsa_id}/remediation'
+            print(f"Updating remediation status: {url}")
+            response = requests.put(url, headers=headers, json={"id": bdsa_id, "remediationStatus": remediation_status, "comment": comment}, verify=False, proxies=proxies)
+            if response.status_code == 202:
+                print("Remediation status updated successfully")
+                successful_suppressions += 1
+            else:
+                print("Falsed to update remediation status")
+
+    if successful_suppressions == len(matching_components):
+        crud.refresh_security_scan_details(db, bitbucket_commit_id, blackduck_url, snapshot_id)
+        return {"message": "Security Team comment and status updated"}
+    elif successful_suppressions > 0:
+        return {"message": f"{successful_suppressions} out of {len(matching_components)} remediation statuses were updated"}
+    else:
+        return {"message": "Failed to update Security Team comment and status"}

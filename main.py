@@ -7,9 +7,12 @@ from sqlalchemy.orm import Session
 from database import get_db
 import crud, schemas
 from models import Commit
+from security_integrations import router
 
 app=FastAPI()
+
 app.mount("/static", StaticFiles(directory="static"), name="static")
+app.include_router(router)
 
 #Load Jinja2 templates
 templates = Jinja2Templates(directory="templates")
@@ -118,6 +121,11 @@ def process_security_data(request_data: schemas.SecurityDataRequest, db: Session
         version_name = request_data.version_name
         application_name = request_data.name
 
+        #Extract project and version IDs from Blackduck URL
+        project_id, version_id = crud.extract_blackduck_uuids(blackduck_url)
+        if not project_id:
+            raise HTTPException(status_code=400, detail="Invalid Blackduck URL format")
+
         # Check if a commit with the same Bitbucket commit ID already exists in the database
         existing_commit = crud.get_commit_by_bitbucket_commit_id(db, bitbucket_commit_id)
         if existing_commit:
@@ -125,6 +133,7 @@ def process_security_data(request_data: schemas.SecurityDataRequest, db: Session
             app_data = {
                 "application_uuid": existing_commit.application_uuid,
                 "bitbucket_commit_id": existing_commit.bitbucket_commit_id,
+                "version_id": existing_commit.version_id,
                 "critical": crud.get_critical_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
                 "high": crud.get_high_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
                 "medium": crud.get_medium_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
@@ -135,27 +144,24 @@ def process_security_data(request_data: schemas.SecurityDataRequest, db: Session
                 "application_data": app_data
             }
         else:
-            #If a commit with the same Bitbucket Commit ID does not exist, create a new commit entry
-            project_id = crud.extract_blackduck_project_uuid(blackduck_url)
-            if not project_id:
-                raise HTTPException(status_code=400, detail="Invalid Blackduck URL format")
-            
+            #If a commit with the same Bitbucket Commit ID does not exist, create a new commit entry         
             existing_app = crud.get_application(db, project_id)
             if not existing_app:
                 app_data = schemas.ApplicationCreate(uuid=project_id, name=application_name)
                 crud.create_application(db, app_data)
 
-            commit_entry = crud.create_commit(db, project_id, bitbucket_commit_id, version_name)
+            commit_entry = crud.create_commit(db, project_id, bitbucket_commit_id, version_name, version_id)
 
             crud.refresh_security_scan_details(db, commit_entry.bitbucket_commit_id, blackduck_url, snapshot_id)
 
             app_data = {
-                "application_uuid": existing_commit.application_uuid,
-                "bitbucket_commit_id": existing_commit.bitbucket_commit_id,
-                "critical": crud.get_critical_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
-                "high": crud.get_high_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
-                "medium": crud.get_medium_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
-                "low": crud.get_low_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id)
+                "application_uuid": project_id,
+                "bitbucket_commit_id": commit_entry.bitbucket_commit_id,
+                "version_id": commit_entry.version_id,
+                "critical": crud.get_critical_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id),
+                "high": crud.get_high_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id),
+                "medium": crud.get_medium_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id),
+                "low": crud.get_low_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id)
             }
             return {
                 "message": "Security data processed successfully",
@@ -197,6 +203,7 @@ def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: st
         "bitbucket_commit_id": bitbucket_commit_id,
         "commit": commit,
         "application": application,
+        "version_id": commit.version_id,
         "coverity_vulns": coverity_vulns,
         "blackduck_vulns": blackduck_vulns,
         "coverity_counts": coverity_counts,

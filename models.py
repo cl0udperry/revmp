@@ -27,7 +27,8 @@ class Commit(Base):
     bitbucket_commit_id = Column(String, unique=True, nullable=False)
     
     release_name = Column(String, nullable = False)
-    status = Column(String, default="In Development") 
+    status = Column(String, default="In Development")
+    version_id = Column(String, nullable=False) 
     commit_date = Column(DateTime, default = datetime.now)
     critical = Column(Integer)
     high = Column(Integer)

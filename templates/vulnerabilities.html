@@ -47,7 +47,7 @@
                     <th>Type</th>
                     <th>Severity</th>
                     <th>Status</th>
-                    <th>Developer Comment</th>
+                    <!-- <th>Developer Comment</th> -->
                     <th>Security Team Comment</th>
                     <th>Triaged Status</th>
                 </tr>
@@ -60,10 +60,12 @@
                     <td>{{ vuln.type }}</td>
                     <td>{{ vuln.severity }}</td>
                     <td>{{ vuln.status }}</td>
+                    <!-- 
                     <td>
                         <input type="text" id="coverity-developer-comment-{{ vuln.cid }}" value="{{ vuln.developer_comment }}" />
                         <button onclick="updateDeveloperCommentCoverity('{{ vuln.cid }}')">Enter</button>
                     </td>
+                    -->
                     <td>
                         <input type="text" id="coverity-security-comment-{{ vuln.cid }}" value="{{ vuln.security_comment }}" />
                         <button onclick="updateSecurityCommentCoverity('{{ vuln.cid }}')">Enter</button>
@@ -109,8 +111,10 @@
                     <td>{{ vuln.recommended_version }}</td>
                     <td>{{ vuln.remediation_status }}</td>
                     <td>
-                        <input type="text" id="blackduck-security-comment-{{ vuln.bdsa_id }}" value="{{ vuln.security_comment }}" />
-                        <button onclick="updateSecurityCommentBlackduck('{{ vuln.bdsa_id }}')">Enter</button>
+                        <input type="text" id="blackduck-security-comment-{{ vuln.bdsa_id }}" value="{{ vuln.security_comment }}" 
+                                data-component-name="{{ vuln.component_name }}" data-version-id="{{ version_id }}"
+                                onkeypress="if (event.key ==='Enter') updateSecurityCommentBlackduck('{{ vuln.bdsa_id }}', '{{ vuln.component_name}}', '{{ version_id }}')">
+                        <button onclick="updateSecurityCommentBlackduck('{{ vuln.bdsa_id }}', '{{ vuln.component_name }}', '{{ version_id }}')">Enter</button>
                     </td>
                     <td>
                         <select id="blackduck-triaged-status-{{ vuln.bdsa_id }}" onchange="updateTriagedStatusBlackduck('{{ vuln.bdsa_id }}')">
@@ -181,29 +185,60 @@
             }
         }
 
-        function updateSecurityCommentBlackduck(bdsa_id) {
+        function updateSecurityCommentBlackduck(bdsa_id, component_name, version_id) {
             var selectedRows = document.querySelectorAll('.blackduck-checkbox:checked');
             if (selectedRows.length > 0) {
                 var comment = document.getElementById("blackduck-security-comment-" + bdsa_id).value;
+                var status = document.getElementById("blackduck-triaged-status-" + bdsa_id).value;
+                var url = window.location.href;
+                var urlParts = url.split('/');
+                var applicationId = urlParts[4];
+                var bitbucketCommitId = urlParts[6];
+                var blackduckUrl = document.getElementById("blackduck-security-comment-" + bdsa_id).getAttribute('data-blackduck-url');
                 for (var i=0; i< selectedRows.length; i++) {
                     var rowId = selectedRows[i].id.replace("blackduck-", "");
-                    fetch('/api/blackduck/vulnerabilities/' + rowId + '/security_comment', {
+                    var rowComponentName = document.getElementById("blackduck-security-comment-" + rowId).getAttribute('data-component-name');
+                    var rowVersionId = document.getElementById("blackduck-security-comment" + rowId).getAttribute('data-version-id');
+                    fetch('/api/blackduck/vulnerabilities/update_remediation_status', {
                         method: 'PUT',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ comment: comment})
+                        body: JSON.stringify({
+                            "bdsa_id": rowId,
+                            "remediationStatus": status,
+                            "comment": comment,
+                            "application_uuid": applicationId,
+                            "component_name": rowComponentName,
+                            "version_id": rowVersionId,
+                            "bitbucket_commit_id": bitbucketCommitId
+                        })
                     })
                     .then(response => response.json())
-                    .then(data => console.log("Security Team comment updated:", data));
+                    .then(data => console.log("Security Team comment and status updated:", data));
                 }
             } else {
                 //Update comment for single row
-                fetch('/api/blackduck/vulnerabilities/' + cid + '/security_comment', {
+                var comment = document.getElementById("blackduck-security-comment-" + bdsa_id).value;
+                var status = document.getElementById("blackduck-triaged-status-" + bdsa_id).value;
+                var url = window.location.href;
+                var urlParts = url.split('/');
+                var applicationId = urlParts[4];
+                var bitbucketCommitId = urlParts[6];
+                var blackduckUrl = document.getElementById("blackduck-security-comment-" + bdsa_id).getAttribute('data-blackduck-url');
+                fetch('/api/blackduck/vulnerabilities/update_remediation_status', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ comment: document.getElementById("blackduck-security-comment-" + cid).value })
+                    body: JSON.stringify({ 
+                        "bdsa_id": bdsaId,
+                        "remediationStatus": status,
+                        "comment": comment,
+                        "application_uuid": applicationId,
+                        "component_name": rowComponentName,
+                        "version_id": version_id,
+                        "bitbucket_commit_id": bitbucketCommitId
+                    })
                 })
                 .then(response => response.json())
-                .then(data => console.log("Security Team comment updated:", data));
+                .then(data => console.log("Security Team comment and status updated:", data));
             }
         }
 
@@ -216,7 +251,7 @@
                 body: JSON.stringify({ status: status})                
             });
         }
-
+        /*
         function updateTriagedStatusBlackduck(bdsa_id) {
             var status = document.getElementById("triaged-status-" + bdsa_id).value;
             // Make API call to update the triaged status
@@ -226,7 +261,7 @@
                 body: JSON.stringify({ status: status})                
             });
         }
-
+        */
         // Select all checkboxes when the "Select All" checkbox is checked
         document.getElementById("coverity-select-all").addEventListener("change", function() {
             var checkboxes = document.querySelectorAll('.coverity-checkbox');

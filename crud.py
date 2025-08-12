@@ -6,13 +6,17 @@ import re
 import security_integrations
 from fastapi import HTTPException
 import logging
+from typing import Tuple
 
 logger = logging.getLogger(__name__)
 
-#1. Extract application UUID from Blackduck URL
-def extract_blackduck_project_uuid(blackduck_url: str) -> str:
-    match = re.search(r"/projects/([^/]+)/versions/", blackduck_url)
-    return match.group(1) if match else None
+#1. Extract application UUID and Version UUID from Blackduck URL
+def extract_blackduck_project_uuid(blackduck_url: str) -> Tuple[str, str]:
+    match = re.search(r"/projects/([^/]+)/versions/([^/]+)", blackduck_url)
+    if match:
+        return match.group(1), match.group(2)
+    else:
+        return None, None
 
 #2. Get an existing application
 def get_application(db: Session, uuid: str):
@@ -36,7 +40,8 @@ def create_commit(db: Session, application_uuid: str, bitbucket_commit_id: str, 
         application_uuid=application_uuid,
         bitbucket_commit_id=bitbucket_commit_id,
         release_name=version_name,
-        status="In Development" #Default
+        status="In Development", #Default
+        version_id=version_id
     )
     db.add(new_commit)
     db.commit()
@@ -234,16 +239,20 @@ def refresh_security_scan_details(db: Session, bitbucket_commit_id: str, blackdu
         raise HTTPException(status_code=404, detail="Commit not found")
     
     #Fetch Blackduck vulnerabilities
-    blackduck_vulnerabilities = security_integrations.get_blackduck_vulnerabilities(blackduck_url)
-
-    #Store blackduck vulnerabilities under the commit
-    store_blackduck_vulnerabilities(db, commit.application_uuid, commit.bitbucket_commit_id, blackduck_vulnerabilities)
+    if blackduck_url is not None and blackduck_url != "":
+        blackduck_vulnerabilities = security_integrations.get_blackduck_vulnerabilities(blackduck_url)
+        #Store blackduck vulnerabilities under the commit
+        store_blackduck_vulnerabilities(db, commit.application_uuid, commit.bitbucket_commit_id, blackduck_vulnerabilities)
+    else:
+        blackduck_vulnerabilities = []
 
     #Fetch Coverity vulnerabilities
-    coverity_vulnerabilities = security_integrations.get_coverity_vulnerabilities(snapshot_id)
-
-    #Store Coverity vulnerabilities under the commit
-    store_coverity_vulnerabilities(db, commit.application_uuid, commit.bitbucket_commit_id, coverity_vulnerabilities)
+    if isinstance(snapshot_id, int) and snapshot_id is not None:
+        coverity_vulnerabilities = security_integrations.get_coverity_vulnerabilities(snapshot_id)
+        #Store Coverity vulnerabilities under the commit
+        store_coverity_vulnerabilities(db, commit.application_uuid, commit.bitbucket_commit_id, coverity_vulnerabilities)
+    else:
+        coverity_vulnerabilities = []
 
     #Update commit counts
     commit.critical = get_critical_vulnerabilities(db, commit.application_uuid, commit.bitbucket_commit_id)
