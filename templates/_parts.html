@@ -1,0 +1,25 @@
+{# Severity blocks for a Counts object. new_counts marks that many blocks per severity as new. #}
+{% macro tally(counts, new_counts=None, extra='') -%}
+<div class="tally {{ extra }}" role="img" aria-label="{{ counts.critical }} critical, {{ counts.high }} high, {{ counts.medium }} medium, {{ counts.low }} low open">
+  {%- if counts.total == 0 %}<span class="none">no open findings</span>{% endif -%}
+  {%- for severity in severities -%}
+    {%- set n = counts[severity|lower] -%}
+    {%- set fresh = new_counts[severity|lower] if new_counts else 0 -%}
+    {%- for i in range(n) %}<i class="{{ severity }}{% if i >= n - fresh %} new{% endif %}"></i>{% endfor -%}
+  {%- endfor -%}
+  {%- for i in range(counts.unknown) %}<i class="Unknown" title="no severity"></i>{% endfor -%}
+</div>
+{%- endmacro %}
+
+{% macro counts_grid(counts) -%}
+<div class="counts" {% if counts.unknown %}title="plus {{ counts.unknown }} without a severity"{% endif %}>
+  {%- for severity in severities %}{% set n = counts[severity|lower] %}<b class="{{ severity }}{% if not n %} zero{% endif %}">{{ n }}</b>{% endfor -%}
+  {%- for severity in severities %}<small>{{ {'Critical': 'crit', 'High': 'high', 'Medium': 'med', 'Low': 'low'}[severity] }}</small>{% endfor -%}
+</div>
+{%- endmacro %}
+
+{% macro delta(comparison) -%}
+{%- if comparison.baseline -%}
+<span class="plus">+{{ comparison.new|length }} new</span> · <span class="minus">−{{ comparison.fixed|length }} fixed</span> · {{ comparison.carried|length }} carried
+{%- else -%}first scan, nothing to compare with{%- endif -%}
+{%- endmacro %}

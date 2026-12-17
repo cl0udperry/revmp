@@ -1,260 +1,230 @@
-from fastapi import FastAPI, Depends, HTTPException
-from fastapi.templating import Jinja2Templates
-from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.requests import Request
-from fastapi.staticfiles import StaticFiles
-from sqlalchemy.orm import Session
-from database import get_db
-import crud, schemas
-from models import Commit
-from security_integrations import IntegrationError, router
 import logging
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+import config
+import crud
+import releases
+import schemas
+import security_integrations
+from database import ROOT, Base, engine, get_db
+from security_integrations import IntegrationError, NotConfiguredError
 
 logger = logging.getLogger(__name__)
 
-app=FastAPI()
 
-app.mount("/static", StaticFiles(directory="static"), name="static")
-app.include_router(router)
+@asynccontextmanager
+async def lifespan(app):
+    Base.metadata.create_all(bind=engine)
+    yield
 
-#Load Jinja2 templates
-templates = Jinja2Templates(directory="templates")
+
+app = FastAPI(title="Re:VMP", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=os.path.join(ROOT, "static")), name="static")
+templates = Jinja2Templates(directory=os.path.join(ROOT, "templates"))
+templates.env.globals["severities"] = releases.SEVERITIES
+templates.env.filters["counts_of"] = releases.Counts.of
+templates.env.filters["short"] = lambda commit_id: (commit_id or "")[:7]
+
+
+def wants_html(request: Request):
+    return request.method == "GET" and "text/html" in request.headers.get("accept", "") and not request.url.path.startswith("/api/")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def html_errors(request: Request, exc: StarletteHTTPException):
+    if wants_html(request):
+        return templates.TemplateResponse(
+            request, "error.html", {"status": exc.status_code, "detail": exc.detail}, status_code=exc.status_code
+        )
+    return await http_exception_handler(request, exc)
+
+
+def application_or_404(db, app_uuid):
+    application = crud.get_application(db, app_uuid)
+    if application is None:
+        raise HTTPException(status_code=404, detail="There's no application with that ID.")
+    return application
+
+
+def commit_or_404(db, app_uuid, bitbucket_commit_id):
+    commit = crud.get_commit(db, app_uuid, bitbucket_commit_id)
+    if commit is None:
+        raise HTTPException(status_code=404, detail="This application has no commit with that ID.")
+    return commit
+
+
+# ---------- Pages ----------
 
 @app.get("/", include_in_schema=False)
 def home():
     return RedirectResponse("/applications/")
 
-#1. List Applications
+
 @app.get("/applications/", response_class=HTMLResponse)
 def list_applications(request: Request, db: Session = Depends(get_db)):
-    applications = crud.get_all_applications(db)
-    app_data = []
-
-    # initialize totals
-    coverity_totals = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-    blackduck_totals = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-    severity_totals = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-
-    for app in applications:
-        production_commit = crud.get_production_commit(db, app.uuid)
-        if production_commit:
-            app_data.append({
-                "uuid": app.uuid,
-                "name": app.name,
-                "critical": crud.get_critical_vulnerabilities(db, app.uuid, production_commit.bitbucket_commit_id),
-                "high": crud.get_high_vulnerabilities(db, app.uuid, production_commit.bitbucket_commit_id),
-                "medium": crud.get_medium_vulnerabilities(db, app.uuid, production_commit.bitbucket_commit_id),
-                "low": crud.get_low_vulnerabilities(db, app.uuid, production_commit.bitbucket_commit_id)
-            })
-
-            # Only include critical for BlackDuck
-            blackduck_totals["critical"] += crud.get_blackduck_critical(db, app.uuid, production_commit.bitbucket_commit_id)
-
-            # Coverity only starts from High
-            coverity_totals["high"] += crud.get_coverity_high(db, app.uuid, production_commit.bitbucket_commit_id)
-            coverity_totals["medium"] += crud.get_coverity_medium(db, app.uuid, production_commit.bitbucket_commit_id)
-            coverity_totals["low"] += crud.get_coverity_low(db, app.uuid, production_commit.bitbucket_commit_id)
-
-            # The rest of BlackDuck
-            blackduck_totals["high"] += crud.get_blackduck_high(db, app.uuid, production_commit.bitbucket_commit_id)
-            blackduck_totals["medium"] += crud.get_blackduck_medium(db, app.uuid, production_commit.bitbucket_commit_id)
-            blackduck_totals["low"] += crud.get_blackduck_low(db, app.uuid, production_commit.bitbucket_commit_id)
-            
-            severity_totals = {
-                "critical": blackduck_totals["critical"],  # Coverity has no critical
-                "high": coverity_totals["high"] + blackduck_totals["high"],
-                "medium": coverity_totals["medium"] + blackduck_totals["medium"],
-                "low": coverity_totals["low"] + blackduck_totals["low"]
-            }
-        else:
-            app_data.append({
-                "uuid": app.uuid,
-                "name": app.name,
-                "critical": 0,
-                "high": 0,
-                "medium": 0,
-                "low": 0
-            })
-    return templates.TemplateResponse(request, "dashboard.html", {
-    "applications": app_data,
-    "coverity_totals": coverity_totals,
-    "blackduck_totals": blackduck_totals,
-    "severity_totals": severity_totals
+    lanes = sorted((releases.lane_for(db, a) for a in crud.get_all_applications(db)), key=releases.sort_key)
+    in_production = sum((lane.production_counts for lane in lanes), releases.Counts())
+    apps_with = {
+        severity: sum(1 for lane in lanes if getattr(lane.production_counts, severity.lower()))
+        for severity in releases.SEVERITIES
+    }
+    return templates.TemplateResponse(request, "releases.html", {
+        "lanes": lanes,
+        "in_production": in_production,
+        "apps_with": apps_with,
+        "live_apps": sum(1 for lane in lanes if lane.production),
     })
 
 
-#2. Get a Specific Application
-@app.get("/applications/{app_uuid}", response_model=schemas.ApplicationResponse)
-def get_application(app_uuid: str, db: Session = Depends(get_db)):
-    #Retrieve details of a specific application
-    app=crud.get_application(db, app_uuid)
-    if not app:
-        raise HTTPException(status_code=404, detail="Application Not Found")
-    return app
+@app.get("/applications/{app_uuid}", include_in_schema=False)
+def application_page(app_uuid: str):
+    return RedirectResponse(f"/applications/{app_uuid}/commits/")
 
-#3. List Commits for Application
+
 @app.get("/applications/{app_uuid}/commits/", response_class=HTMLResponse)
 def list_commits(app_uuid: str, request: Request, db: Session = Depends(get_db)):
-    application = crud.get_application(db, app_uuid)
-    if not application:
-        raise HTTPException(status_code=400, detail="Application Not Found")
-    
-    commits = crud.get_commits_for_application(db, app_uuid)
-    if not commits:
-        raise HTTPException(status_code=404, detail="No Commits Found")
-    
-    #Calculate the sum of vulnerabilities for each severity type
-    for commit in commits:
-        commit.critical = crud.get_critical_vulnerabilities(db, app_uuid, commit.bitbucket_commit_id)
-        commit.high = crud.get_high_vulnerabilities(db, app_uuid, commit.bitbucket_commit_id)
-        commit.medium = crud.get_medium_vulnerabilities(db, app_uuid, commit.bitbucket_commit_id)
-        commit.low = crud.get_low_vulnerabilities(db, app_uuid, commit.bitbucket_commit_id)
-
-    return templates.TemplateResponse(request, "commit_list.html", {
-        "commits": commits,
-        "app_uuid": app_uuid,
-        "application": application
+    application = application_or_404(db, app_uuid)
+    lane = releases.lane_for(db, application)
+    rows = []
+    for commit in lane.commits:
+        comparison = releases.compare(lane.commits, commit)
+        rows.append({"commit": commit, "counts": lane.counts[commit.id], "comparison": comparison})
+    return templates.TemplateResponse(request, "application.html", {
+        "application": application,
+        "lane": lane,
+        "rows": rows,
     })
 
-#4. Process Securit Data (Fetch and Store Blackduck & Coverity vulnerailities)
+
+@app.get(
+    "/applications/{app_uuid}/commits/{bitbucket_commit_id}/vulnerabilities",
+    name="get_vulnerabilities",
+    response_class=HTMLResponse,
+)
+def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: str, db: Session = Depends(get_db)):
+    application = application_or_404(db, app_uuid)
+    commit = commit_or_404(db, app_uuid, bitbucket_commit_id)
+    commits = crud.get_commits_for_application(db, app_uuid)
+    comparison = releases.compare(commits, commit)
+    counts = releases.counts_for(commit)
+    gate = None
+    if commit.status != "In Production" and comparison.baseline is not None and comparison.baseline.status == "In Production":
+        gate = releases.Counts.of(comparison.new)
+    return templates.TemplateResponse(request, "release.html", {
+        "application": application,
+        "commit": commit,
+        "comparison": comparison,
+        "counts": counts,
+        "gate": gate,
+        "production": crud.get_production_commit(db, app_uuid),
+        "remediation_statuses": schemas.REMEDIATION_STATUSES,
+        "triage_enabled": security_integrations.blackduck_configured(),
+    })
+
+
+# ---------- Actions ----------
+
+@app.put("/applications/{app_uuid}/commits/{bitbucket_commit_id}/status")
+def update_status(request_data: schemas.StatusDataRequest, app_uuid: str, bitbucket_commit_id: str, db: Session = Depends(get_db)):
+    commit = commit_or_404(db, app_uuid, bitbucket_commit_id)
+    crud.set_commit_status(db, commit, request_data.status)
+    return {"message": "Status updated", "status": commit.status}
+
+
 @app.put("/process-security-data/")
 def process_security_data(request_data: schemas.SecurityDataRequest, db: Session = Depends(get_db)):
-    new_record = None # Removed again if the first scan import fails
+    """Called by the pipeline after a scan: import the findings for one commit."""
+    project_id, version_id = security_integrations.extract_blackduck_uuids(request_data.blackduck_url)
+    if not project_id:
+        raise HTTPException(status_code=400, detail="Invalid Black Duck URL format")
+
+    created = []  # Removed again if the first import fails, so a failed scan never looks like a clean one
+    commit = crud.get_commit_by_bitbucket_commit_id(db, request_data.bitbucket_commit_id)
+    if commit is not None and commit.application_uuid != project_id:
+        raise HTTPException(status_code=409, detail="This commit ID already belongs to another application")
+
+    application = crud.get_application(db, project_id)
+    if application is None:
+        if crud.get_application_by_name(db, request_data.name):
+            raise HTTPException(status_code=409, detail=f"Another Black Duck project is already called {request_data.name!r}")
+        application = crud.create_application(db, project_id, request_data.name)
+        created.append(application)
+
+    if commit is None:
+        commit = crud.create_commit(db, project_id, request_data.bitbucket_commit_id, request_data.version_name, version_id)
+        created.append(commit)
+    else:
+        commit.release_name = request_data.version_name
+        commit.version_id = version_id
+
     try:
-        blackduck_url = request_data.blackduck_url
-        snapshot_id = request_data.snapshot_id
-        bitbucket_commit_id = request_data.bitbucket_commit_id
-        version_name = request_data.version_name
-        application_name = request_data.name
-
-        #Extract project and version IDs from Blackduck URL
-        project_id, version_id = crud.extract_blackduck_uuids(blackduck_url)
-        if not project_id:
-            raise HTTPException(status_code=400, detail="Invalid Blackduck URL format")
-
-        # Check if a commit with the same Bitbucket commit ID already exists in the database
-        existing_commit = crud.get_commit_by_bitbucket_commit_id(db, bitbucket_commit_id)
-        if existing_commit:
-            crud.refresh_security_scan_details(db, existing_commit.bitbucket_commit_id, blackduck_url, snapshot_id)
-            app_data = {
-                "application_uuid": existing_commit.application_uuid,
-                "bitbucket_commit_id": existing_commit.bitbucket_commit_id,
-                "version_id": existing_commit.version_id,
-                "critical": crud.get_critical_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
-                "high": crud.get_high_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
-                "medium": crud.get_medium_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id),
-                "low": crud.get_low_vulnerabilities(db, existing_commit.application_uuid, existing_commit.bitbucket_commit_id)
-            }
-            return {
-                "message": "Security data refreshed successfully",
-                "application_data": app_data
-            }
-        else:
-            #If a commit with the same Bitbucket Commit ID does not exist, create a new commit entry         
-            existing_app = crud.get_application(db, project_id)
-            if not existing_app:
-                app_data = schemas.ApplicationCreate(uuid=project_id, name=application_name)
-                new_record = crud.create_application(db, app_data)
-
-            commit_entry = crud.create_commit(db, project_id, bitbucket_commit_id, version_name, version_id)
-            new_record = new_record or commit_entry
-
-            crud.refresh_security_scan_details(db, commit_entry.bitbucket_commit_id, blackduck_url, snapshot_id)
-
-            app_data = {
-                "application_uuid": project_id,
-                "bitbucket_commit_id": commit_entry.bitbucket_commit_id,
-                "version_id": commit_entry.version_id,
-                "critical": crud.get_critical_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id),
-                "high": crud.get_high_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id),
-                "medium": crud.get_medium_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id),
-                "low": crud.get_low_vulnerabilities(db, project_id, commit_entry.bitbucket_commit_id)
-            }
-            return {
-                "message": "Security data processed successfully",
-                "application_data": app_data
-            }
-    except HTTPException:
-        raise
-    except Exception as e:
-        #Don't leave an empty commit behind: it would look like a clean scan
+        crud.refresh_security_scan_details(db, commit, request_data.blackduck_url, request_data.snapshot_id)
+    except Exception as error:
         db.rollback()
-        if new_record is not None:
-            db.delete(new_record)
-            db.commit()
-        if isinstance(e, IntegrationError):
-            raise HTTPException(status_code=502, detail=str(e))
+        for record in reversed(created):
+            db.delete(record)
+        db.commit()
+        if isinstance(error, NotConfiguredError):
+            raise HTTPException(status_code=503, detail=str(error))
+        if isinstance(error, IntegrationError):
+            raise HTTPException(status_code=502, detail=str(error))
         logger.exception("Processing security data failed")
         raise HTTPException(status_code=500, detail="Could not process the security data")
 
-#5. Get all Vulnerabilities for a Commit
-@app.get("/applications/{app_uuid}/commits/{bitbucket_commit_id}/vulnerabilities", name="get_vulnerabilities", response_class=HTMLResponse)
-def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: str, db: Session = Depends(get_db)):
-    commit = crud.get_commit(db, app_uuid, bitbucket_commit_id)
-    if commit is None:
-        raise HTTPException(status_code=404, detail="Commit not found")
-    
-    coverity_vulns = crud.get_coverity_vulnerabilities_for_commit(db, app_uuid, commit.bitbucket_commit_id)
-    blackduck_vulns = crud.get_blackduck_vulnerabilities_for_commit(db, app_uuid, commit.bitbucket_commit_id)
-    
-    application = crud.get_application(db, app_uuid)
-
-    # Vulnerability counts
-    coverity_counts = {
-        "critical": 0,  # Coverity doesn't have critical
-        "high": crud.get_coverity_high(db, app_uuid, bitbucket_commit_id),
-        "medium": crud.get_coverity_medium(db, app_uuid, bitbucket_commit_id),
-        "low": crud.get_coverity_low(db, app_uuid, bitbucket_commit_id)
+    counts = releases.counts_for(commit)
+    return {
+        "message": "Security data imported",
+        "application_data": {
+            "application_uuid": project_id,
+            "bitbucket_commit_id": commit.bitbucket_commit_id,
+            "version_id": commit.version_id,
+            **{severity.lower(): getattr(counts, severity.lower()) for severity in releases.SEVERITIES},
+        },
     }
 
-    blackduck_counts = {
-        "critical": crud.get_blackduck_critical(db, app_uuid, bitbucket_commit_id),
-        "high": crud.get_blackduck_high(db, app_uuid, bitbucket_commit_id),
-        "medium": crud.get_blackduck_medium(db, app_uuid, bitbucket_commit_id),
-        "low": crud.get_blackduck_low(db, app_uuid, bitbucket_commit_id)
-    }
 
-    return templates.TemplateResponse(request, "vulnerabilities.html", {
-        "app_uuid": app_uuid,
-        "bitbucket_commit_id": bitbucket_commit_id,
-        "commit": commit,
-        "application": application,
-        "remediation_statuses": schemas.REMEDIATION_STATUSES,
-        "coverity_vulns": coverity_vulns,
-        "blackduck_vulns": blackduck_vulns,
-        "coverity_counts": coverity_counts,
-        "blackduck_counts": blackduck_counts
-    })
+@app.put("/api/blackduck/vulnerabilities/update_remediation_status")
+def update_remediation_status(request_data: schemas.RemediationUpdateRequest, db: Session = Depends(get_db)):
+    """Write a triage decision back to Black Duck, then refresh this commit's Black Duck findings."""
+    commit = commit_or_404(db, request_data.application_uuid, request_data.bitbucket_commit_id)
+    try:
+        updated = security_integrations.update_blackduck_remediation(
+            commit.application_uuid, commit.version_id, request_data.bdsa_id,
+            request_data.remediationStatus, request_data.comment,
+        )
+    except NotConfiguredError as error:
+        raise HTTPException(status_code=503, detail=str(error))
+    except IntegrationError as error:
+        raise HTTPException(status_code=502, detail=str(error))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Black Duck doesn't list this vulnerability for this version")
 
-#6. Get Current Prod Commit for an Application (need?)
-@app.get("/applications/{app_uuid}/commits/get-current-production-commit")
+    blackduck_url = f"{config.blackduckBaseUrl}/api/projects/{commit.application_uuid}/versions/{commit.version_id}"
+    try:
+        crud.refresh_security_scan_details(db, commit, blackduck_url, None)
+    except IntegrationError as error:
+        raise HTTPException(status_code=502, detail="Black Duck was updated, but reading it back failed") from error
+    return {"message": "Triage saved to Black Duck", "updated": updated}
+
+
+# ---------- JSON ----------
+
+@app.get("/api/applications/{app_uuid}", response_model=schemas.ApplicationResponse)
+def get_application(app_uuid: str, db: Session = Depends(get_db)):
+    return application_or_404(db, app_uuid)
+
+
+@app.get("/api/applications/{app_uuid}/production-commit")
 def get_current_production_commit(app_uuid: str, db: Session = Depends(get_db)):
-    current_production_commit =db.query(Commit).filter(Commit.application_uuid == app_uuid, Commit.status == "In Production").first()
-    if current_production_commit:
-        return {"bitbucket_commit_id": current_production_commit.bitbucket_commit_id}
-    else:
-        return {"bitbucket_commit_id": None}
-    
-#7. To update commit status (Important to go from dev to prod status need to furnish the logic to only have 1 in prod)
-@app.put("/applications/{app_uuid}/commits/{bitbucket_commit_id}/status", response_model=None)
-def update_status(request_data:schemas.StatusDataRequest, app_uuid: str, bitbucket_commit_id: str, db: Session = Depends(get_db)):
-    status = request_data.status
-    valid_status_values = ["In Development", "In Production", "Archived"]
-    if status not in valid_status_values:
-        raise HTTPException(status_code=400, detail="Invalid status value")
-
-    commit = crud.get_commit_by_bitbucket_commit_id(db, bitbucket_commit_id)
-
-    if commit:
-        #Check if the new status is "In Production" and update the current "In Production commit to "Archived"
-        if status == "In Production":
-            get_current_production_commit = crud.get_production_commit(db, app_uuid)
-            if get_current_production_commit and get_current_production_commit.bitbucket_commit_id != bitbucket_commit_id:
-                get_current_production_commit.status = "Archived"
-                db.commit()
-        #Update the commit status
-        commit.status = status
-        db.commit()
-        return {"message": "Status updated successfully"}
-    else:
-        raise HTTPException(status_code=404, detail="Commit Not Found")
+    application_or_404(db, app_uuid)
+    commit = crud.get_production_commit(db, app_uuid)
+    return {"bitbucket_commit_id": commit.bitbucket_commit_id if commit else None}

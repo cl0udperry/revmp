@@ -1,16 +1,19 @@
+import os
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-#1. Database URL: default to SQLite for development, configurable for PostgreSQL
-SQLALCHEMY_DATABASE_URL = "sqlite:///./sql_app.db"
+ROOT = os.path.dirname(os.path.abspath(__file__))
 
-engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+# SQLite file next to the code by default, so the app works from any working directory.
+# Set REVMP_DATABASE_URL to use another database.
+DATABASE_URL = os.getenv("REVMP_DATABASE_URL", f"sqlite:///{os.path.join(ROOT, 'sql_app.db')}")
 
-#3. SessionLocal for session management
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-#4. Base model class for ORM models
 Base = declarative_base()
+
 
 def get_db():
     db = SessionLocal()

@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% from "_parts.html" import tally, counts_grid, delta %}
+{% block title %}{{ application.name }}{% endblock %}
+
+{% block band %}
+  <div class="crumb"><a href="{{ url_for('list_applications') }}">Releases</a> / {{ application.name }}</div>
+  <h1>{{ application.name }}</h1>
+  <p class="lede">
+    {% if lane.production %}In production: <span class="mono">{{ lane.production.release_name }}</span>.{% else %}Nothing in production yet.{% endif %}
+    {{ rows|length }} scanned release{{ 's' if rows|length != 1 }}, newest first. Releases newer than production are compared with production. The rest are compared with the release before them.
+  </p>
+{% endblock %}
+
+{% block content %}
+  {% if not rows %}
+    <div class="empty-state"><p>No scans imported for this application yet.</p></div>
+  {% else %}
+  <div class="history">
+    {% for row in rows %}{% set c = row.commit %}
+    <div class="entry {{ c.status|replace(' ', '-') }}{% if c.status == 'In Production' %} production{% endif %}">
+      <div>
+        <div class="rel"><a href="{{ url_for('get_vulnerabilities', app_uuid=application.uuid, bitbucket_commit_id=c.bitbucket_commit_id) }}">{{ c.release_name }}</a></div>
+        <div class="sub"><span class="mono">{{ c.bitbucket_commit_id|short }}</span> · scanned {{ c.commit_date.strftime('%d %b %Y') }}</div>
+        <div class="state {{ c.status|replace(' ', '-') }}">{{ c.status }}</div>
+      </div>
+      <div>{{ tally(row.counts, new_counts=row.comparison.new|counts_of if row.comparison.baseline else None) }}</div>
+      <div>{{ counts_grid(row.counts) }}</div>
+      <div class="delta">
+        {% if row.comparison.baseline %}vs <span class="mono">{{ row.comparison.baseline.release_name.split('/')[0] }}</span><br>{% endif %}
+        {{ delta(row.comparison) }}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+{% endblock %}

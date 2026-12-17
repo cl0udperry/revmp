@@ -1,23 +1,27 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}EVM Platform{% endblock %}</title>
-
-    <!-- Import Chart.js -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-
-    <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Releases{% endblock %} · Re:VMP</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}">
+  <link rel="icon" href="{{ url_for('static', path='favicon.svg') }}" type="image/svg+xml">
 </head>
 <body>
-    <nav class="top-bar">
-        Re:VMP
-    </nav>
-
-    <main class="container">
-        {% block content %}
-        {% endblock %}
-    </main>
+  <header class="masthead">
+    <div class="wrap topline">
+      <a class="brand" href="{{ url_for('list_applications') }}">Re<span>:</span>VMP</a>
+      <nav>
+        <a href="{{ url_for('list_applications') }}" {% if nav == 'releases' %}class="on"{% endif %}>Releases</a>
+        <a href="/docs">Pipeline API</a>
+      </nav>
+    </div>
+    <div class="band"><div class="wrap">{% block band %}{% endblock %}</div></div>
+  </header>
+  <main><div class="wrap">{% block content %}{% endblock %}</div></main>
+  {% block scripts %}{% endblock %}
 </body>
 </html>
