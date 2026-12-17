@@ -1,13 +1,16 @@
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.templating import Jinja2Templates
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.requests import Request
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 from database import get_db
 import crud, schemas
 from models import Commit
-from security_integrations import router
+from security_integrations import IntegrationError, router
+import logging
+
+logger = logging.getLogger(__name__)
 
 app=FastAPI()
 
@@ -16,6 +19,10 @@ app.include_router(router)
 
 #Load Jinja2 templates
 templates = Jinja2Templates(directory="templates")
+
+@app.get("/", include_in_schema=False)
+def home():
+    return RedirectResponse("/applications/")
 
 #1. List Applications
 @app.get("/applications/", response_class=HTMLResponse)
@@ -68,8 +75,7 @@ def list_applications(request: Request, db: Session = Depends(get_db)):
                 "medium": 0,
                 "low": 0
             })
-    return templates.TemplateResponse("dashboard.html", {
-    "request": request,
+    return templates.TemplateResponse(request, "dashboard.html", {
     "applications": app_data,
     "coverity_totals": coverity_totals,
     "blackduck_totals": blackduck_totals,
@@ -104,8 +110,7 @@ def list_commits(app_uuid: str, request: Request, db: Session = Depends(get_db))
         commit.medium = crud.get_medium_vulnerabilities(db, app_uuid, commit.bitbucket_commit_id)
         commit.low = crud.get_low_vulnerabilities(db, app_uuid, commit.bitbucket_commit_id)
 
-    return templates.TemplateResponse("commit_list.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "commit_list.html", {
         "commits": commits,
         "app_uuid": app_uuid,
         "application": application
@@ -114,6 +119,7 @@ def list_commits(app_uuid: str, request: Request, db: Session = Depends(get_db))
 #4. Process Securit Data (Fetch and Store Blackduck & Coverity vulnerailities)
 @app.put("/process-security-data/")
 def process_security_data(request_data: schemas.SecurityDataRequest, db: Session = Depends(get_db)):
+    new_record = None # Removed again if the first scan import fails
     try:
         blackduck_url = request_data.blackduck_url
         snapshot_id = request_data.snapshot_id
@@ -148,9 +154,10 @@ def process_security_data(request_data: schemas.SecurityDataRequest, db: Session
             existing_app = crud.get_application(db, project_id)
             if not existing_app:
                 app_data = schemas.ApplicationCreate(uuid=project_id, name=application_name)
-                crud.create_application(db, app_data)
+                new_record = crud.create_application(db, app_data)
 
             commit_entry = crud.create_commit(db, project_id, bitbucket_commit_id, version_name, version_id)
+            new_record = new_record or commit_entry
 
             crud.refresh_security_scan_details(db, commit_entry.bitbucket_commit_id, blackduck_url, snapshot_id)
 
@@ -167,8 +174,18 @@ def process_security_data(request_data: schemas.SecurityDataRequest, db: Session
                 "message": "Security data processed successfully",
                 "application_data": app_data
             }
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        #Don't leave an empty commit behind: it would look like a clean scan
+        db.rollback()
+        if new_record is not None:
+            db.delete(new_record)
+            db.commit()
+        if isinstance(e, IntegrationError):
+            raise HTTPException(status_code=502, detail=str(e))
+        logger.exception("Processing security data failed")
+        raise HTTPException(status_code=500, detail="Could not process the security data")
 
 #5. Get all Vulnerabilities for a Commit
 @app.get("/applications/{app_uuid}/commits/{bitbucket_commit_id}/vulnerabilities", name="get_vulnerabilities", response_class=HTMLResponse)
@@ -197,13 +214,12 @@ def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: st
         "low": crud.get_blackduck_low(db, app_uuid, bitbucket_commit_id)
     }
 
-    return templates.TemplateResponse("vulnerabilities.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "vulnerabilities.html", {
         "app_uuid": app_uuid,
         "bitbucket_commit_id": bitbucket_commit_id,
         "commit": commit,
         "application": application,
-        "version_id": commit.version_id,
+        "remediation_statuses": schemas.REMEDIATION_STATUSES,
         "coverity_vulns": coverity_vulns,
         "blackduck_vulns": blackduck_vulns,
         "coverity_counts": coverity_counts,
@@ -211,11 +227,11 @@ def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: st
     })
 
 #6. Get Current Prod Commit for an Application (need?)
-@app.get("/applications/{app_uuid}/commits/get-curent-production-commit")
+@app.get("/applications/{app_uuid}/commits/get-current-production-commit")
 def get_current_production_commit(app_uuid: str, db: Session = Depends(get_db)):
     current_production_commit =db.query(Commit).filter(Commit.application_uuid == app_uuid, Commit.status == "In Production").first()
     if current_production_commit:
-        return {"bitbucket_commit_id": current_production_commit.id}
+        return {"bitbucket_commit_id": current_production_commit.bitbucket_commit_id}
     else:
         return {"bitbucket_commit_id": None}
     

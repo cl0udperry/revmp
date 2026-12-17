@@ -1,6 +1,5 @@
 from sqlalchemy import create_engine
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import declarative_base, sessionmaker
 
 #1. Database URL: default to SQLite for development, configurable for PostgreSQL
 SQLALCHEMY_DATABASE_URL = "sqlite:///./sql_app.db"

@@ -10,9 +10,14 @@
 
         <!-- Dashboard Charts -->
 
+        <div class="filter">
+            <label><input type="checkbox" id="toggleCoverity" checked> Coverity</label>
+            <label><input type="checkbox" id="toggleBlackDuck" checked> BlackDuck</label>
+        </div>
+
         <!-- Full-Width Chart Container -->
         <div class="dashboard">
-            <div class="chart-container" style="height: 300px; width: 1000px;">
+            <div class="chart-container" style="height: 300px;">
                 <canvas id="vulnChart" style="width: 100%; height: 100%;"></canvas>
             </div>
         </div>
@@ -144,6 +149,14 @@
             vulnConfig
         );
     
+        // Filter the application table by name
+        function filterTable() {
+            const search = document.getElementById("searchInput").value.toLowerCase();
+            document.querySelectorAll("#applicationsTable .app-row").forEach(function (row) {
+                row.hidden = !row.cells[0].textContent.toLowerCase().includes(search);
+            });
+        }
+
         // Toggle dataset visibility
         document.getElementById("toggleCoverity").addEventListener("change", function () {
             vulnChart.data.datasets[0].hidden = !this.checked;

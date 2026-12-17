@@ -1,5 +1,5 @@
-from pydantic import BaseModel
-from typing import Any, List, Optional
+from pydantic import BaseModel, ConfigDict
+from typing import List, Literal, Optional, get_args
 from datetime import datetime
 
 #1. Application Schemas
@@ -15,8 +15,7 @@ class ApplicationResponse(ApplicationBase):
     uuid: str
     commits: Optional[List["CommitResponse"]] = []
 
-    class Config:
-        orm_mode = True # Enables ORM compatibility (e.g. with SQLAlchemy models)
+    model_config = ConfigDict(from_attributes=True) # Enables ORM compatibility (e.g. with SQLAlchemy models)
 
 #2. Commit Schemas
 class CommitBase(BaseModel):
@@ -33,8 +32,7 @@ class CommitResponse(CommitBase):
     application_uuid: str
     bitbucket_commit_id: str
 
-    class Config:
-        orm_mode = True
+    model_config = ConfigDict(from_attributes=True) # Enables ORM compatibility (e.g. with SQLAlchemy models)
 
 #3. Coverity Vulnerability Schema
 class CoverityVulnerabilityBase(BaseModel):
@@ -54,13 +52,12 @@ class CoverityVulnerabilityResponse(CoverityVulnerabilityBase):
     id: int
     created_at: datetime
     
-    class Config:
-        orm_mode = True
+    model_config = ConfigDict(from_attributes=True) # Enables ORM compatibility (e.g. with SQLAlchemy models)
     
 #4. Blackduck vulnerability Schema
 class BlackduckVulnerabilityBase(BaseModel):
     bdsa_id: str
-    component_name_name: str
+    component_name: str
     severity: str
     remediation_status: str
     bitbucket_commit_id: str
@@ -75,8 +72,7 @@ class BlackduckVulnerabilityResponse(BlackduckVulnerabilityBase):
     id: int
     created_at: datetime
 
-    class Config:
-        orm_mode = True                                 
+    model_config = ConfigDict(from_attributes=True) # Enables ORM compatibility (e.g. with SQLAlchemy models)
 
 #5. Security Data Processing Request Schema
 class SecurityDataRequest(BaseModel):
@@ -89,3 +85,17 @@ class SecurityDataRequest(BaseModel):
 #6. For Commit Status Endpoint
 class StatusDataRequest(BaseModel):
     status: str
+
+#7. For writing a triage decision back to Blackduck (these are Blackduck's own status values)
+RemediationStatus = Literal[
+    "NEW", "NEEDS_REVIEW", "REMEDIATION_REQUIRED", "REMEDIATION_COMPLETE", "DUPLICATE", "IGNORED", "MITIGATED", "PATCHED"
+]
+REMEDIATION_STATUSES = get_args(RemediationStatus)
+
+class RemediationUpdateRequest(BaseModel):
+    application_uuid: str
+    bitbucket_commit_id: str
+    bdsa_id: str
+    component_name: str
+    remediationStatus: RemediationStatus
+    comment: str = ""
