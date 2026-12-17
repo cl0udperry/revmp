@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% from "_parts.html" import tally, counts_grid, delta %}
+{% set nav = 'releases' %}
+{% block title %}Releases{% endblock %}
+
+{% block band %}
+  <h1>Releases</h1>
+  <p class="lede">For each application: the release it replaced, the one in production and the newest one in development. The arrow before development shows what that release would add and fix if it went to production.</p>
+  <div class="exposure">
+    <div class="figures">
+      {% for severity in severities %}{% set n = in_production[severity|lower] %}
+      <div class="figure {{ severity }}{% if not n %} zero{% endif %}"><b>{{ n }}</b><span>{{ severity|lower }} in production{% if n %}, {{ apps_with[severity] }} app{{ 's' if apps_with[severity] != 1 }}{% endif %}</span></div>
+      {% endfor %}
+    </div>
+    {{ tally(in_production, extra='big on-teal') }}
+  </div>
+{% endblock %}
+
+{% block content %}
+  {% if not lanes %}
+    <div class="empty-state">
+      <p>No applications yet. Send a scan from your pipeline to <a href="/docs"><span class="mono">PUT /process-security-data/</span></a>, or run <span class="mono">python seed.py</span> to load the demo data.</p>
+    </div>
+  {% else %}
+  <div class="legend">
+    <span><span class="tally"><i class="Critical"></i><i class="High"></i><i class="Medium"></i><i class="Low"></i></span> one block per open finding: critical, high, medium, low</span>
+    <span><span class="tally"><i class="High new"></i></span> outlined: new since production</span>
+  </div>
+
+  {% for lane in lanes %}{% set headline, tone = lane.headline() %}
+  <section class="lane" aria-label="{{ lane.application.name }}">
+    <div class="lane-head">
+      <a class="app" href="{{ url_for('list_commits', app_uuid=lane.application.uuid) }}">{{ lane.application.name }}</a>
+      <span class="headline {{ tone }}">{{ headline }}</span>
+    </div>
+    <div class="rail">
+      {% if lane.archived %}{% set c = lane.archived %}
+      <a class="stop" href="{{ url_for('get_vulnerabilities', app_uuid=lane.application.uuid, bitbucket_commit_id=c.bitbucket_commit_id) }}">
+        <span class="what">Archived</span><span class="rel">{{ c.release_name }}</span>
+        {{ tally(lane.counts[c.id]) }}{{ counts_grid(lane.counts[c.id]) }}
+      </a>
+      {% else %}<div class="stop empty"><span class="what">Archived</span><br>none yet</div>{% endif %}
+
+      <div class="link"><span>replaced by</span></div>
+
+      {% if lane.production %}{% set c = lane.production %}
+      <a class="stop production" href="{{ url_for('get_vulnerabilities', app_uuid=lane.application.uuid, bitbucket_commit_id=c.bitbucket_commit_id) }}">
+        <span class="what">In production</span><span class="rel">{{ c.release_name }}</span>
+        {{ tally(lane.counts[c.id]) }}{{ counts_grid(lane.counts[c.id]) }}
+      </a>
+      {% else %}<div class="stop empty"><span class="what">In production</span><br>nothing released yet</div>{% endif %}
+
+      <div class="link">
+        {% if lane.comparison and lane.comparison.baseline and lane.production %}
+          <span><span class="plus">+{{ lane.comparison.new|length }} new</span><br><span class="minus">−{{ lane.comparison.fixed|length }} fixed</span></span>
+        {% else %}<span>next</span>{% endif %}
+      </div>
+
+      {% if lane.development %}{% set c = lane.development %}
+      <a class="stop" href="{{ url_for('get_vulnerabilities', app_uuid=lane.application.uuid, bitbucket_commit_id=c.bitbucket_commit_id) }}">
+        <span class="what">In development</span><span class="rel">{{ c.release_name }}</span>
+        {{ tally(lane.counts[c.id], new_counts=lane.comparison.new|counts_of if lane.production else None) }}{{ counts_grid(lane.counts[c.id]) }}
+      </a>
+      {% else %}<div class="stop empty"><span class="what">In development</span><br>nothing waiting to ship</div>{% endif %}
+    </div>
+  </section>
+  {% endfor %}
+  {% endif %}
+{% endblock %}

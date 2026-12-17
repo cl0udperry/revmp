@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+{% from "_parts.html" import tally, counts_grid %}
+{% block title %}{{ application.name }} {{ commit.release_name }}{% endblock %}
+
+{% macro finding_row(f, editable) -%}
+<div class="finding">
+  <div class="bar {{ f.severity }}"></div>
+  <div class="body">
+    <div class="top"><span class="id">{{ f.ident }}</span><span class="sev">{{ f.severity }} · {{ f.source }}</span></div>
+    <div class="title">{{ f.title }}</div>
+    <div class="meta">
+      {{ f.detail }}
+      {% if f.since and f.since.id != commit.id %} · open since <span class="mono">{{ f.since.release_name.split('/')[0] }}</span>{% endif %}
+      {% if f.status not in ('NEW', 'New') %} · {{ f.status|replace('_', ' ')|lower }}{% endif %}
+    </div>
+    {% if f.comment %}<div class="note">“{{ f.comment }}”</div>{% endif %}
+    {% if editable and f.source == 'Black Duck' %}
+    <details class="triage">
+      <summary>Triage</summary>
+      <form class="triage-form" data-bdsa="{{ f.bdsa_id }}">
+        <select name="status" {% if not triage_enabled %}disabled{% endif %} aria-label="Remediation status for {{ f.ident }}">
+          {% for s in remediation_statuses %}<option value="{{ s }}" {% if s == f.status %}selected{% endif %}>{{ s|replace('_', ' ')|lower }}</option>{% endfor %}
+        </select>
+        <input type="text" name="comment" value="{{ f.comment }}" placeholder="Why? Saved to Black Duck" {% if not triage_enabled %}disabled{% endif %} aria-label="Comment for {{ f.ident }}">
+        <div><button type="submit" {% if not triage_enabled %}disabled{% endif %}>Save to Black Duck</button> <span class="error" role="status"></span></div>
+      </form>
+    </details>
+    {% endif %}
+  </div>
+</div>
+{%- endmacro %}
+
+{% macro column(kind, title, items, blurb, editable=True) -%}
+<section class="col {{ kind }}">
+  <header><div><h2>{{ title }}</h2><p>{{ blurb }}</p></div><span class="n">{{ items|length }}</span></header>
+  {% for f in items %}{{ finding_row(f, editable) }}{% else %}<div class="empty-col">None.</div>{% endfor %}
+</section>
+{%- endmacro %}
+
+{% block band %}
+  <div class="crumb"><a href="{{ url_for('list_applications') }}">Releases</a> / <a href="{{ url_for('list_commits', app_uuid=application.uuid) }}">{{ application.name }}</a> / <span class="mono">{{ commit.bitbucket_commit_id|short }}</span></div>
+  <h1>{{ application.name }} · <span class="mono">{{ commit.release_name }}</span></h1>
+  <p class="lede">
+    {{ commit.status }}, scanned {{ commit.commit_date.strftime('%d %b %Y, %H:%M') }}.
+    {% if comparison.baseline %}
+      Compared with <a href="{{ url_for('get_vulnerabilities', app_uuid=application.uuid, bitbucket_commit_id=comparison.baseline.bitbucket_commit_id) }}">{{ comparison.baseline.release_name }}</a>{% if comparison.baseline.status == 'In Production' %}, which is in production{% else %}, the release before it{% endif %}.
+    {% else %}
+      First scan of this application, so there's nothing to compare it with.
+    {% endif %}
+  </p>
+{% endblock %}
+
+{% block content %}
+  <div class="summary-row">
+    <div><div class="label">Open findings in this release</div>{{ tally(counts, new_counts=comparison.new|counts_of if comparison.baseline else None, extra='big') }}</div>
+    <div>{{ counts_grid(counts) }}</div>
+  </div>
+
+  {% if not triage_enabled %}
+  <p class="notice">Triage writes the decision back to Black Duck, so it's off until <span class="mono">BLACKDUCK_URL</span> and <span class="mono">BLACKDUCK_API_TOKEN</span> are set. Coverity findings are triaged in Coverity.</p>
+  {% endif %}
+
+  {% if comparison.baseline %}
+  <div class="board">
+    {{ column('new', 'New', comparison.new, 'Open here, not open in ' ~ comparison.baseline.release_name.split('/')[0]) }}
+    {{ column('carried', 'Carried over', comparison.carried, 'Still open from ' ~ comparison.baseline.release_name.split('/')[0]) }}
+    {{ column('fixed', 'Fixed', comparison.fixed, 'Open in ' ~ comparison.baseline.release_name.split('/')[0] ~ ', gone or closed here', editable=False) }}
+  </div>
+  {% else %}
+  <div class="board single">{{ column('carried', 'Open', comparison.open, 'Everything open in this scan') }}</div>
+  {% endif %}
+
+  {% if comparison.closed %}
+  <details class="closed">
+    <summary>{{ comparison.closed|length }} closed in Black Duck (mitigated, ignored and so on)</summary>
+    <table>
+      {% for f in comparison.closed %}
+      <tr><td class="mono">{{ f.ident }}</td><td>{{ f.title }}</td><td>{{ f.severity }}</td><td>{{ f.status|replace('_', ' ')|lower }}</td><td>{{ f.comment }}</td></tr>
+      {% endfor %}
+    </table>
+  </details>
+  {% endif %}
+
+  <div class="gate">
+    <div>
+      {% if commit.status == 'In Production' %}
+        This is the release in production.
+      {% elif gate is not none %}
+        {% if gate.critical or gate.high %}
+          Promoting this release would put
+          {% if gate.critical %}<b>{{ gate.critical }} critical</b>{% endif %}{% if gate.critical and gate.high %} and {% endif %}{% if gate.high %}<b>{{ gate.high }} high</b>{% endif %}
+          finding{{ 's' if gate.critical + gate.high != 1 }} into production that aren't there today.
+        {% elif gate.total %}
+          Promoting this release adds {{ gate.total }} finding{{ 's' if gate.total != 1 }} below high to production.
+        {% else %}
+          Promoting this release adds nothing new to production.
+        {% endif %}
+      {% elif production %}
+        This release is older than the one in production, <span class="mono">{{ production.release_name }}</span>. Putting it back in production would be a rollback.
+      {% else %}
+        Nothing is in production yet. Promoting this release makes it the baseline for the next ones.
+      {% endif %}
+    </div>
+    <form class="controls" id="status-form">
+      <select name="status" aria-label="Release status">
+        {% for s in ('In Development', 'In Production', 'Archived') %}<option {% if s == commit.status %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+      <button type="submit">Update status</button>
+      <span class="error" role="status"></span>
+    </form>
+  </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const release = { app: {{ application.uuid|tojson }}, commit: {{ commit.bitbucket_commit_id|tojson }} };
+
+  async function send(url, body, errorEl) {
+    errorEl.textContent = "Saving…";
+    try {
+      const response = await fetch(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (response.ok) { window.location.reload(); return; }
+      const data = await response.json().catch(() => ({}));
+      errorEl.textContent = typeof data.detail === "string" ? data.detail : "Couldn't save (" + response.status + ")";
+    } catch (e) {
+      errorEl.textContent = "Couldn't reach the server";
+    }
+  }
+
+  document.getElementById("status-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    send(`/applications/${encodeURIComponent(release.app)}/commits/${encodeURIComponent(release.commit)}/status`,
+         { status: form.status.value }, form.querySelector(".error"));
+  });
+
+  document.querySelectorAll(".triage-form").forEach((form) => form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    send("/api/blackduck/vulnerabilities/update_remediation_status", {
+      application_uuid: release.app, bitbucket_commit_id: release.commit, bdsa_id: form.dataset.bdsa,
+      remediationStatus: form.status.value, comment: form.comment.value,
+    }, form.querySelector(".error"));
+  }));
+</script>
+{% endblock %}
