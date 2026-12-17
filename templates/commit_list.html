@@ -32,7 +32,7 @@
                             <option value="In Production" {% if commit.status == "In Production" %}selected{% endif %}>In Production</option>
                             <option value="Archived" {% if commit.status == "Archived" %}selected{% endif %}>Archived</option>
                         </select>
-                        <button onclick="confirmStatus('{{ application.uuid }}', '{{ commit.id }}')">Enter</button>
+                        <button class="save-status" data-commit-id="{{ commit.bitbucket_commit_id }}" data-select-id="status-{{ commit.id }}">Enter</button>
                     </td>
                     <td>{{ commit.critical }}</td>
                     <td>{{ commit.high }}</td>
@@ -45,39 +45,24 @@
     </div>
 
     <script>
-        function confirmStatus(app_uuid, bitbucket_commit_id) {
-            var status = document.getElementById("status-" + bitbucket_commit_id).value;
-            if (status === "In Production") {
-                fetch('/applications/${app_uuid}/commits/get-current-production-commit')
-                .then(response => response.json())
-                .then(data => {
-                    var curentProductionCommitId = data.bitbucket_commit_id;
-                    if (curentProductionCommitId !== bitbucket_commit_id) {
-                        fetch('/applications/${app_uuid}/commits/${currentProductionCommitId}/status', {
-                            method: "PUT",
-                            headers: { "Content-Type": "applcation/json" },
-                            body: JSON.stringify({ status:"Archived"})
-                        })
-                        .then(response => response.json())
-                        .then(data => console.log("Current production commit moved to Archived:", data));
-                    }
-                    fetch('/applications/${app_uuid}/commits/${bitbucket_commit_id}/status', {
-                        method: "PUT",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ status: status})
-                    })
-                    .then(response => response.json())
-                    .then(data => console.log("Status confirmed:", data));
-                });
+        const appUuid = {{ application.uuid | tojson }};
+
+        // The server archives the current production commit when a new one is promoted
+        async function saveStatus(event) {
+            const button = event.currentTarget;
+            const status = document.getElementById(button.dataset.selectId).value;
+            const response = await fetch(`/applications/${appUuid}/commits/${encodeURIComponent(button.dataset.commitId)}/status`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ status: status })
+            });
+            if (response.ok) {
+                window.location.reload();
             } else {
-                fetch('/applications/${app_uuid}/commits/${bitbucket_commit_id}/status', {
-                    method: "PUT",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ status: status})
-                })
-                .then(response => response.json())
-                .then(data => console.log("Status confirmed:", data));
+                alert("The status could not be updated.");
             }
         }
+
+        document.querySelectorAll(".save-status").forEach(button => button.addEventListener("click", saveStatus));
     </script>
     {% endblock %}

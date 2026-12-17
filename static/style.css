@@ -124,3 +124,15 @@ canvas {
     height: 100% !important;
     display: block;
 }
+
+.security-comment {
+    width: 140px;
+}
+
+.triaged-status {
+    width: 130px;
+}
+
+.blackduck-table th, .blackduck-table td {
+    padding: 14px 8px;
+}

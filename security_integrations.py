@@ -1,253 +1,224 @@
-import requests
-from sqlalchemy.orm import Session
-from database import get_db
 import logging
-import re
-import warnings
-import json
-from fastapi import APIRouter, Depends
+
+import requests
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+import config
 import crud
+import schemas
+from database import get_db
 
 # Module for integrations with Coverity and Blackduck security scanning tools
 # Uses credentials and settings from config.py for API access
 
-try:
-    import config
-except ImportError:
-    raise ImportError("The config.py module is required")
-
-warnings.filterwarnings("ignore")
-
 logger = logging.getLogger(__name__)
-proxies = {
-    "http": "",
-    "https": "",
-}
+
+BLACKDUCK_BOM_MEDIA_TYPE = "application/vnd.blackducksoftware.bill-of-materials-6+json"
+BLACKDUCK_PAGE_SIZE = 200
+COVERITY_PAGE_SIZE = 1000
+TIMEOUT_SECONDS = 30
+
+
+class IntegrationError(Exception):
+    """Raised when Blackduck or Coverity can't return a complete result.
+
+    Callers must not treat this as "no vulnerabilities found".
+    """
+
 
 def blackduck_auth():
-    # bearerToken and csrf_token for Blackduck authentication
-    url = f"{config.blackduckBaseUrl}/api/tokens/authenticate"
-    payload = {}
-    headers = {'Authorization': config.blackduckAPI}
-    response = requests.request("POST", url, headers = headers, data = payload, verify = False, proxies = proxies)
-    bearerToken = json.loads(response.text)["bearerToken"]
-    bearerToken = 'Bearer' + bearerToken
-    csrf_token = response.headers.get('X-CSRF-TOKEN')
-    return bearerToken, csrf_token
+    # Exchange the API token for a bearer token and CSRF token
+    if not config.blackduckBaseUrl or not config.blackduckApiToken:
+        raise IntegrationError("BLACKDUCK_URL and BLACKDUCK_API_TOKEN are not set")
+    response = requests.post(
+        f"{config.blackduckBaseUrl}/api/tokens/authenticate",
+        headers={"Authorization": f"token {config.blackduckApiToken}"},
+        timeout=TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()["bearerToken"], response.headers.get("X-CSRF-TOKEN")
+
+
+def blackduck_headers():
+    bearerToken, csrf_token = blackduck_auth()
+    return {
+        "Authorization": f"Bearer {bearerToken}",
+        "X-CSRF-TOKEN": csrf_token,
+        "Accept": BLACKDUCK_BOM_MEDIA_TYPE,
+    }
+
+
+def get_blackduck_bom_items(project_id, version_id, headers):
+    # One item per vulnerability per component. Follow the paging until everything is read.
+    url = f"{config.blackduckBaseUrl}/api/projects/{project_id}/versions/{version_id}/vulnerable-bom-components"
+    items = []
+    while True:
+        response = requests.get(
+            url,
+            headers=headers,
+            params={"limit": BLACKDUCK_PAGE_SIZE, "offset": len(items)},
+            timeout=TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        page = response.json()
+        items.extend(page["items"])
+        if not page["items"] or len(items) >= page["totalCount"]:
+            return items
+
+
+def get_blackduck_upgrade_version(component_version_url, headers):
+    # Upgrade guidance is nice to have, so a failure here is logged and not fatal
+    if not component_version_url:
+        return None
+    try:
+        response = requests.get(
+            f"{component_version_url}/upgrade-guidance",
+            headers={**headers, "Accept": "application/json"},
+            timeout=TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        guidance = response.json()
+    except (requests.RequestException, ValueError) as error:
+        logger.warning("No upgrade guidance from %s: %s", component_version_url, error)
+        return None
+    target = guidance.get("shortTerm") or guidance.get("longTerm") or {}
+    return target.get("versionName")
+
 
 def get_blackduck_vulnerabilities(blackduck_url):
     # Retrieve vulnerabilities from a Blackduck project version
+    project_id, version_id = crud.extract_blackduck_uuids(blackduck_url)
+    if not project_id:
+        raise IntegrationError("Invalid Blackduck URL format")
+
     try:
-        # Parse the Blackduck url to extract projectId and versionId
-        match = re.search(r"/projects/([^/]+)/versions/([^/]+)", blackduck_url)
-        if not match: 
-            logger.error("Invalid Blackduck URL format: %s, blackduck_url")
-            return[]
-        project_id, version_id = match.group(1), match.group(2)
-
-        #Base URL for API calls
-        base_url = config.blackduckBaseUrl
-        vulnerability_url = f"{base_url}/api/projects/{project_id}/versions/{version_id}/vulnerability-bom/?limit=200"
-        bearerToken, csrf_token = blackduck_auth()
-        headers = {
-            'Authorization': bearerToken,
-            'X-XSRF-TOKEN': csrf_token
-        }
-        logger.info(f"Fetching Blackduck vulnerabilities for project {project_id}, version {version_id}")
-
-        #Fetch Vulnerabilities
-        response = requests.get(vulnerability_url, headers=headers, verify=False, proxies=proxies)
-        response.raise_for_status()
-        vulnerability_data = response.json()
-
-        #Extract vuln details
+        headers = blackduck_headers()
         vulnerabilities = {}
-        for item in vulnerability_data.get('items', []):
-            vulnerabilities_url = next((link.get("href") for link in item.get("meta", {}).get("links", []) if link.get("rel") == "vulnerabilities"), None)
+        upgrade_versions = {}
+        for item in get_blackduck_bom_items(project_id, version_id, headers):
+            vulnerability = item["vulnerabilityWithRemediation"]
+            bdsa_id = vulnerability["vulnerabilityName"]
+            if bdsa_id in vulnerabilities:
+                continue  # Same vulnerability in another component: count it once per commit
 
-            if vulnerabilities_url:
-                response = requests.get(vulnerability_url, headers=headers, verify=False, proxies=proxies)
-                response.raise_for_status()
-                vulnerabilities_data = response.json()
+            component_url = item.get("componentVersion")
+            if component_url not in upgrade_versions:
+                upgrade_versions[component_url] = get_blackduck_upgrade_version(component_url, headers)
 
-                for vulnerability in vulnerabilities_data.get("items", []):
-                    bdsa_id = vulnerability.get("id")
+            vulnerabilities[bdsa_id] = {
+                "bdsa_id": bdsa_id,
+                "component_name": item["componentName"],
+                "severity": vulnerability.get("severity"),
+                "remediationStatus": vulnerability.get("remediationStatus"),
+                "comment": vulnerability.get("remediationComment"),
+                "recommended_version": upgrade_versions[component_url],
+            }
+    except (requests.RequestException, KeyError, ValueError) as error:
+        logger.error("Failed to retrieve Blackduck vulnerabilities: %r", error)
+        raise IntegrationError("Could not retrieve vulnerabilities from Blackduck") from error
 
-                    vuln_info = {
-                        "bdsa_id": bdsa_id,
-                        "component_name": item.get("componentName"),
-                        "component_version": item.get("componentVersionName"),
-                        "severity": vulnerability.get("cvss3", {}).get("severity"),
-                        "upgrade_guidance_url": next((link.get("href") for link in item.get("_meta", {}).get("links", []) if link.get("rel") == "upgrade-guidance"), None),
-                        "remediationStatus": vulnerability.get("remediationStatus"),
-                        "comment": vulnerability.get("comment")
-                    }
+    logger.info("Found %d vulnerabilities in Blackduck version %s", len(vulnerabilities), version_id)
+    return list(vulnerabilities.values())
 
-                    # Call Upgrade Guidance API for remediation info
-                    if vuln_info["upgrade_guidance_url"]:
-                        remediation_info = get_blackduck_remediation(vuln_info["upgrade_guidance_url"], headers)
-                        vuln_info.update(remediation_info)
 
-                    if vuln_info["bdsa_id"] is not None:
-                        vulnerabilities[bdsa_id] = vuln_info
-
-        logger.info(f"Found {len(vulnerabilities)} vulnerabiltiies in Blackduck project version {version_id}")
-
-        return list(vulnerabilities.values())
-    except requests.RequestException as req_error:
-        logger.error("Failed to retrieve Blackduck vulnerabilities %s", req_error)
-        return []
-    except Exception as e:
-        logger.exception("An error occurred while retrieveing Blackduck vulnerabilities %s", e)
-        return []
-
-def get_blackduck_remediation(upgrade_guidance_url, headers):
-    # Fetches upgrade/remediation details for a specific Blackduck vulnerability
-    try:
-        logger.info(f"Fetching remediation details from {upgrade_guidance_url}")
-        bearerToken, csrf_token = blackduck_auth()
-        headers = {
-            'Authorization': bearerToken,
-            'X-XSRF-TOKEN': csrf_token
-        }
-        response = requests.get(upgrade_guidance_url, headers=headers, verify=False, proxies=proxies)
-        response.raise_for_status()
-        remediation_data = response.json()
-
-        return {
-            "upgrade_recommendation": remediation_data.get("upgradeGuidance",{}).get("upgradeRecommendation", "None"),
-        }
-    except requests.RequestException as req_err:
-        logger.warning("Failed to retrieve remediation details from %s: %s", upgrade_guidance_url, req_err)
-        return {"remediation_status": "Unknown", "upgrade_recommendation": "None"}
-    
-def get_blackduck_vuln_details(vuln_url, headers):
-    # Fetches detailed Blackduck vulnerability data, including BDSA ID and Severity
-    try:
-        logger.info(f"Fetching detailed vulnerability info from {vuln_url}")
-        response = requests.get(vuln_url, headers=headers, verify=False, proxies=proxies)
-        response.raise_for_status()
-        vuln_data = response.json()
-
-        return {
-            "bdsa_id": vuln_data.get("id"),
-            "severity": vuln_data.get("cvss", {}).get("severity", "Unknown")
-        }
-    except requests.RequestException as req_err:
-        logger.warning("Failed to retrieve Blackduck vulnerability details from %s: %s", vuln_url, req_err)
-        return {"bdsa_id": "Unknown", "severity":"None"}
-    
 def get_coverity_vulnerabilities(snapshot_id):
-    # Retrieve vulnerabilities from Coverity Snapshot
-    try:
-        # Build the URL for snapshot details and make the GET request
-        base_url = config.coverityBaseUrl 
-        snapshot_url = f"{base_url}/api/v2/snapshots/{snapshot_id}"
-        headers = {'Authorization': config.coverityBasicAuthString}
-        logger.info(f"Fetching Coverity snapshot details for snapshotID {snapshot_id}")
-        response = requests.get(snapshot_url, headers=headers, verify=False, proxies=proxies)
-        response.raise_for_status()
-        snapshot_data = response.json()
+    # Retrieve new issues from a Coverity snapshot
+    if not config.coverityBaseUrl or not config.coverityUser or not config.coverityKey:
+        raise IntegrationError("COVERITY_URL, COVERITY_USER and COVERITY_KEY are not set")
+    auth = (config.coverityUser, config.coverityKey)
 
-        #Extract stream ID from snapshot details
-        stream_id = snapshot_data.get("streamId")
-    
-        if not stream_id:
-            logger.error("Stram ID not found for snapshot ID %s", snapshot_id)
-            return []
-        
-        #Fetch issues from Coverity Search API
-        search_url = f"{base_url}/api/v2/issues/search?includeColumnLavels=true&rowCount=10000"
-        search_payload = {
-            "filter": [
+    try:
+        # The search is filtered by stream, so look up which stream the snapshot belongs to
+        response = requests.get(
+            f"{config.coverityBaseUrl}/api/v2/snapshots/{snapshot_id}", auth=auth, timeout=TIMEOUT_SECONDS
+        )
+        response.raise_for_status()
+        stream_id = response.json()["streamId"]
+
+        search = {
+            "filters": [
                 {
                     "columnKey": "streams",
                     "matchMode": "oneOrMoreMatch",
-                    "matchers": [
-                        {"class": "Stream", "id": stream_id, "type": "idMatcher"}
-                    ]
+                    "matchers": [{"class": "Stream", "id": str(stream_id), "type": "idMatcher"}],
                 }
             ],
-            "snapshotScope": {
-                "show": {
-                    "scope": snapshot_id,
-                    "includeOutdatedSnapshots": False
-                }
-            },
-            "columns": ["displayImpact", "displayType", "cid", "status"]
+            "snapshotScope": {"show": {"scope": str(snapshot_id), "includeOutdatedSnapshots": False}},
+            "columns": ["cid", "displayImpact", "displayType", "status"],
         }
-        logger.info(f"Searching Coverity issues for stream {stream_id} and snapshot {snapshot_id}")
-        search_resp = requests.post(search_url)
-        search_resp.raise_for_status()
-        results = search_resp.json()
+        rows = []
+        while True:
+            response = requests.post(
+                f"{config.coverityBaseUrl}/api/v2/issues/search",
+                auth=auth,
+                params={
+                    "includeColumnLabels": "true",
+                    "queryType": "bySnapshot",
+                    "offset": len(rows),
+                    "rowCount": COVERITY_PAGE_SIZE,
+                },
+                json=search,
+                timeout=TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            page = response.json()
+            rows.extend(page["rows"])
+            if not page["rows"] or len(rows) >= page["totalRows"]:
+                break
 
-        #Extract issues from response
-        issues = results.get('rows', [])
+        # Each row is a list of {"key": ..., "value": ...} cells
+        issues = [{cell["key"]: cell["value"] for cell in row} for row in rows]
+    except (requests.RequestException, KeyError, ValueError) as error:
+        logger.error("Failed to retrieve Coverity issues for snapshot %s: %r", snapshot_id, error)
+        raise IntegrationError("Could not retrieve issues from Coverity") from error
 
-        #Filter only "New" issues
-        new_issues = []
-        for issue in issues:
-            issue_dict = {}
-            for item in issue:
-                issue_dict[item.get('key')] =  item.get('value')
-            if issue_dict.get('status', '').lower() == "new":
-                if 'cid' in issue_dict:
-                    new_issues.append(issue_dict)
+    new_issues = [issue for issue in issues if (issue.get("status") or "").lower() == "new"]
+    logger.info("Found %d new issues in Coverity snapshot %s", len(new_issues), snapshot_id)
+    return new_issues
 
-        logger.info(f"Found {len(new_issues)} new issues in Coverity snapshot {snapshot_id}")
-
-        return new_issues
-    except requests.RequestException as req_err:
-        print(f"Error: {req_err}")
-        logger.error("Failed to retrieve Coverity vulnerabilities for snapshot %s: %s, snapsho_id, req_err")
-        return[]
-    except Exception as e:
-        logger.exception("An error occurred while retrieving Coverity vulnerabilities fr snapshot %s: %s", snapshot_id, e)
-        return []
 
 router = APIRouter(prefix="/api/blackduck/vulnerabilities")
-@router.put("/update_remediation_status")
-async def update_remediation_status(data: dict, db: Session = Depends(get_db)):
-    bdsa_id = data.get("bdsa_id")
-    remediation_status = data.get("remediationStatus")
-    comment = data.get("comment")
-    application_uuid = data.get("application_uuid")
-    version_id = data.get("version_id")
-    component_name = data.get("component_name")
-    bitbucket_commit_id = data.get("bitbucket_commit_id")
-    blackduck_url = f'{config.blackduckurl}/projects/{application_uuid}/versions/{version_id}/components'
-    snapshot_id = None
-    bearerToken, csrf_token = blackduck_auth()
-    headers = {
-        'Authorization': bearerToken,
-        'X-CSRF-TOKEN': csrf_token
-    }
-    successful_suppressions = 0
-    bom_endpoint = f"{config.blackduck}/projects/{application_uuid}/versions/{version_id}/vulnerability-bom?offawr=0&limit=100&sort=project.name%20ASC"
-    response = requests.get(bom_endpoint, headers=headers, verify=False, proxies=proxies)
-    #Check the response status code
-    if response.status_code == 200:
-        # parse the response json
-        data = response.json()
-        matching_components = [component for component in data["items"] if component["componentName"] == component_name]
-        for component in matching_components:
-            component_url = component["componentVersionOrigin"]
-            component_url_parts = component_url.split('/')
-            indexed = component_url_parts.index('components')
-            extracted_path = '/'.join(component_url_parts[indexed + 1:])
-            url = f'{config.blackduckurl}/projects/{application_uuid}/versions/{version_id}/components/{extracted_path}/vulnerabilities/{bdsa_id}/remediation'
-            print(f"Updating remediation status: {url}")
-            response = requests.put(url, headers=headers, json={"id": bdsa_id, "remediationStatus": remediation_status, "comment": comment}, verify=False, proxies=proxies)
-            if response.status_code == 202:
-                print("Remediation status updated successfully")
-                successful_suppressions += 1
-            else:
-                print("Falsed to update remediation status")
 
-    if successful_suppressions == len(matching_components):
-        crud.refresh_security_scan_details(db, bitbucket_commit_id, blackduck_url, snapshot_id)
-        return {"message": "Security Team comment and status updated"}
-    elif successful_suppressions > 0:
-        return {"message": f"{successful_suppressions} out of {len(matching_components)} remediation statuses were updated"}
-    else:
-        return {"message": "Failed to update Security Team comment and status"}
+
+@router.put("/update_remediation_status")
+def update_remediation_status(request_data: schemas.RemediationUpdateRequest, db: Session = Depends(get_db)):
+    # Write the triage decision back to Blackduck, then refresh this commit from Blackduck
+    commit = crud.get_commit(db, request_data.application_uuid, request_data.bitbucket_commit_id)
+    if commit is None:
+        raise HTTPException(status_code=404, detail="Commit not found")
+
+    updated = 0
+    matching_items = []
+    try:
+        headers = blackduck_headers()
+        matching_items = [
+            item
+            for item in get_blackduck_bom_items(commit.application_uuid, commit.version_id, headers)
+            if item["componentName"] == request_data.component_name
+            and item["vulnerabilityWithRemediation"]["vulnerabilityName"] == request_data.bdsa_id
+        ]
+        for item in matching_items:
+            response = requests.put(
+                item["_meta"]["href"],
+                headers={**headers, "Content-Type": BLACKDUCK_BOM_MEDIA_TYPE},
+                json={"remediationStatus": request_data.remediationStatus, "comment": request_data.comment},
+                timeout=TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            updated += 1
+    except (IntegrationError, requests.RequestException, KeyError, ValueError) as error:
+        logger.error("Blackduck remediation update failed: %r", error)
+        raise HTTPException(
+            status_code=502, detail=f"Blackduck update failed after {updated} of {len(matching_items)} changes"
+        ) from error
+
+    if not matching_items:
+        raise HTTPException(status_code=404, detail="Vulnerability not found in Blackduck for this component")
+
+    blackduck_url = f"{config.blackduckBaseUrl}/api/projects/{commit.application_uuid}/versions/{commit.version_id}"
+    try:
+        crud.refresh_security_scan_details(db, commit.bitbucket_commit_id, blackduck_url, None)
+    except IntegrationError as error:
+        raise HTTPException(status_code=502, detail="Blackduck was updated, but the refresh failed") from error
+    return {"message": "Security Team comment and status updated", "updated": updated}

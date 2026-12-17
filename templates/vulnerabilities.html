@@ -37,58 +37,35 @@
             </tbody>
         </table>
 
-        <!-- Coverity Vulnerabilities Table -->
+        <!-- Coverity Vulnerabilities Table (read-only: triage in Coverity) -->
         <h3>Coverity Vulnerabilities</h3>
         <table class="app-table">
             <thead>
                 <tr>
-                    <th><input type="checkbox" id="coverity-select-all"></th>
                     <th>CID</th>
                     <th>Type</th>
                     <th>Severity</th>
                     <th>Status</th>
-                    <!-- <th>Developer Comment</th> -->
-                    <th>Security Team Comment</th>
-                    <th>Triaged Status</th>
                 </tr>
             </thead>
             <tbody>
                 {% for vuln in coverity_vulns %}
                 <tr>
-                    <td><input type="checkbox" id="coverity-{{ vuln.cid }}" class="coverity-checkbox"></td>
                     <td>{{ vuln.cid }}</td>
                     <td>{{ vuln.type }}</td>
                     <td>{{ vuln.severity }}</td>
                     <td>{{ vuln.status }}</td>
-                    <!-- 
-                    <td>
-                        <input type="text" id="coverity-developer-comment-{{ vuln.cid }}" value="{{ vuln.developer_comment }}" />
-                        <button onclick="updateDeveloperCommentCoverity('{{ vuln.cid }}')">Enter</button>
-                    </td>
-                    -->
-                    <td>
-                        <input type="text" id="coverity-security-comment-{{ vuln.cid }}" value="{{ vuln.security_comment }}" />
-                        <button onclick="updateSecurityCommentCoverity('{{ vuln.cid }}')">Enter</button>
-                    </td>
-                    <td>
-                        <select id="coverity-triaged-status-{{ vuln.cid }}" onchange="updateTriagedStatusCoverity('{{ vuln.cid }}')">
-                            <option value="--Select--" {% if vuln.triaged_status == "--Select--" %}selected{% endif %}>--Select--</option>
-                            <option value="False Positive" {% if vuln.triaged_status == "False Positive" %}selected{% endif %}>False Positive</option>
-                            <option value="Fix Required" {% if vuln.triaged_status == "Fix Required" %}selected{% endif %}>Fix Required</option>
-                            <option value="Risk Mitigated" {% if vuln.triaged_status == "Risk Mitigated" %}selected{% endif %}>Risk Mitigated</option>
-                        </select>
-                    </td>
                 </tr>
                 {% endfor %}
                 {% if coverity_vulns|length == 0 %}
-                <tr><td colspan="9">No Coverity Vulnerabilities Found.</td></tr>
+                <tr><td colspan="4">No Coverity Vulnerabilities Found.</td></tr>
                 {% endif %}
             </tbody>
         </table>
 
         <!-- Blackduck Vulnerabilities Table -->
         <h3>Blackduck Vulnerabilities</h3>
-        <table class="app-table">
+        <table class="app-table blackduck-table">
             <thead>
                 <tr>
                     <th><input type="checkbox" id="blackduck-select-all"></th>
@@ -103,179 +80,70 @@
             </thead>
             <tbody>
                 {% for vuln in blackduck_vulns %}
-                <tr>
-                    <td><input type="checkbox" id="blackduck-{{ vuln.bdsa_id }}" class="blackduck-checkbox"></td>
+                <tr class="blackduck-row" data-bdsa-id="{{ vuln.bdsa_id }}" data-component-name="{{ vuln.component_name }}">
+                    <td><input type="checkbox" class="blackduck-checkbox"></td>
                     <td>{{ vuln.bdsa_id }}</td>
                     <td>{{ vuln.component_name }}</td>
                     <td>{{ vuln.type }}</td>
-                    <td>{{ vuln.recommended_version }}</td>
+                    <td>{{ vuln.recommended_version or "-" }}</td>
                     <td>{{ vuln.remediation_status }}</td>
+                    <td><input type="text" class="security-comment" value="{{ vuln.security_comment or '' }}"></td>
                     <td>
-                        <input type="text" id="blackduck-security-comment-{{ vuln.bdsa_id }}" value="{{ vuln.security_comment }}" 
-                                data-component-name="{{ vuln.component_name }}" data-version-id="{{ version_id }}"
-                                onkeypress="if (event.key ==='Enter') updateSecurityCommentBlackduck('{{ vuln.bdsa_id }}', '{{ vuln.component_name}}', '{{ version_id }}')">
-                        <button onclick="updateSecurityCommentBlackduck('{{ vuln.bdsa_id }}', '{{ vuln.component_name }}', '{{ version_id }}')">Enter</button>
-                    </td>
-                    <td>
-                        <select id="blackduck-triaged-status-{{ vuln.bdsa_id }}" onchange="updateTriagedStatusBlackduck('{{ vuln.bdsa_id }}')">
-                            <option value="NEW" {% if vuln.remediation_status == "NEW" %}selected{% endif %}>NEW</option>
-                            <option value="IGNORED" {% if vuln.remediation_status == "IGNORED" %}selected{% endif %}>IGNORED</option>
-                            <option value="MITIGATED" {% if vuln.remediation_status == "MITIGATED" %}selected{% endif %}>MITIGATED</option>
+                        <select class="triaged-status">
+                            {% for status in remediation_statuses %}
+                            <option value="{{ status }}" {% if vuln.remediation_status == status %}selected{% endif %}>{{ status }}</option>
+                            {% endfor %}
                         </select>
+                        <button class="save-blackduck">Enter</button>
                     </td>
                 </tr>
                 {% endfor %}
                 {% if blackduck_vulns|length == 0 %}
-                <tr><td colspan="9">No Blackduck Vulnerabilities Found.</td></tr>
+                <tr><td colspan="8">No Blackduck Vulnerabilities Found.</td></tr>
                 {% endif %}
             </tbody>
         </table>
     </div>
 
     <script>
-        function updateDeveloperComment(cid) {
-            var selectedRows = document.querySelectorAll('.coverity-checkbox:checked');
-            if (selectedRows.length > 0) {
-                var comment = document.getElementById("coverity-developer-comment-" + cid).value;
-                for (var i=0; i< selectedRows.length; i++) {
-                    var rowId = selectedRows[i].id.replace("coverity-", "");
-                    fetch('/api/coverity/vulnerabilities/' + rowId + '/developer_comment', {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ comment: comment})
+        const appUuid = {{ application.uuid | tojson }};
+        const bitbucketCommitId = {{ commit.bitbucket_commit_id | tojson }};
+
+        // Saves one row. If rows are ticked, applies this row's comment and status to all of them.
+        async function saveBlackduck(event) {
+            const row = event.currentTarget.closest("tr");
+            const comment = row.querySelector(".security-comment").value;
+            const status = row.querySelector(".triaged-status").value;
+            const ticked = [...document.querySelectorAll(".blackduck-row")]
+                .filter(r => r.querySelector(".blackduck-checkbox").checked);
+            let failed = 0;
+
+            for (const target of ticked.length > 0 ? ticked : [row]) {
+                const response = await fetch("/api/blackduck/vulnerabilities/update_remediation_status", {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        application_uuid: appUuid,
+                        bitbucket_commit_id: bitbucketCommitId,
+                        bdsa_id: target.dataset.bdsaId,
+                        component_name: target.dataset.componentName,
+                        remediationStatus: status,
+                        comment: comment
                     })
-                    .then(response => response.json())
-                    .then(data => console.log("Developer comment updated:", data));
-                }
-            } else {
-                //Update comment for single row
-                fetch('/api/coverity/vulnerabilities/' + cid + '/developer_comment', {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ comment: document.getElementById("coverity-developer-comment-" + cid).value })
-                })
-                .then(response => response.json())
-                .then(data => console.log("Developer comment updated:", data));
+                });
+                if (!response.ok) failed++;
             }
+
+            if (failed > 0) {
+                alert(failed + " update(s) could not be saved to Blackduck.");
+            }
+            window.location.reload();
         }
 
-        function updateSecurityCommentCoverity(cid) {
-            var selectedRows = document.querySelectorAll('.coverity-checkbox:checked');
-            if (selectedRows.length > 0) {
-                var comment = document.getElementById("coverity-security-comment-" + cid).value;
-                for (var i=0; i< selectedRows.length; i++) {
-                    var rowId = selectedRows[i].id.replace("coverity-", "");
-                    fetch('/api/coverity/vulnerabilities/' + rowId + '/security_comment', {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ comment: comment})
-                    })
-                    .then(response => response.json())
-                    .then(data => console.log("Security Team comment updated:", data));
-                }
-            } else {
-                //Update comment for single row
-                fetch('/api/coverity/vulnerabilities/' + cid + '/security_comment', {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ comment: document.getElementById("coverity-security-comment-" + cid).value })
-                })
-                .then(response => response.json())
-                .then(data => console.log("Security Team comment updated:", data));
-            }
-        }
+        document.querySelectorAll(".save-blackduck").forEach(button => button.addEventListener("click", saveBlackduck));
 
-        function updateSecurityCommentBlackduck(bdsa_id, component_name, version_id) {
-            var selectedRows = document.querySelectorAll('.blackduck-checkbox:checked');
-            if (selectedRows.length > 0) {
-                var comment = document.getElementById("blackduck-security-comment-" + bdsa_id).value;
-                var status = document.getElementById("blackduck-triaged-status-" + bdsa_id).value;
-                var url = window.location.href;
-                var urlParts = url.split('/');
-                var applicationId = urlParts[4];
-                var bitbucketCommitId = urlParts[6];
-                var blackduckUrl = document.getElementById("blackduck-security-comment-" + bdsa_id).getAttribute('data-blackduck-url');
-                for (var i=0; i< selectedRows.length; i++) {
-                    var rowId = selectedRows[i].id.replace("blackduck-", "");
-                    var rowComponentName = document.getElementById("blackduck-security-comment-" + rowId).getAttribute('data-component-name');
-                    var rowVersionId = document.getElementById("blackduck-security-comment" + rowId).getAttribute('data-version-id');
-                    fetch('/api/blackduck/vulnerabilities/update_remediation_status', {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            "bdsa_id": rowId,
-                            "remediationStatus": status,
-                            "comment": comment,
-                            "application_uuid": applicationId,
-                            "component_name": rowComponentName,
-                            "version_id": rowVersionId,
-                            "bitbucket_commit_id": bitbucketCommitId
-                        })
-                    })
-                    .then(response => response.json())
-                    .then(data => console.log("Security Team comment and status updated:", data));
-                }
-            } else {
-                //Update comment for single row
-                var comment = document.getElementById("blackduck-security-comment-" + bdsa_id).value;
-                var status = document.getElementById("blackduck-triaged-status-" + bdsa_id).value;
-                var url = window.location.href;
-                var urlParts = url.split('/');
-                var applicationId = urlParts[4];
-                var bitbucketCommitId = urlParts[6];
-                var blackduckUrl = document.getElementById("blackduck-security-comment-" + bdsa_id).getAttribute('data-blackduck-url');
-                fetch('/api/blackduck/vulnerabilities/update_remediation_status', {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ 
-                        "bdsa_id": bdsaId,
-                        "remediationStatus": status,
-                        "comment": comment,
-                        "application_uuid": applicationId,
-                        "component_name": rowComponentName,
-                        "version_id": version_id,
-                        "bitbucket_commit_id": bitbucketCommitId
-                    })
-                })
-                .then(response => response.json())
-                .then(data => console.log("Security Team comment and status updated:", data));
-            }
-        }
-
-        function updateTriagedStatusCoverity(cid) {
-            var status = document.getElementById("triaged-status-" + cid).value;
-            // Make API call to update the triaged status
-            fetch('/api/coverity/vulnerabilities/' + cid + '/triaged_status', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ status: status})                
-            });
-        }
-        /*
-        function updateTriagedStatusBlackduck(bdsa_id) {
-            var status = document.getElementById("triaged-status-" + bdsa_id).value;
-            // Make API call to update the triaged status
-            fetch('/api/blackduck/vulnerabilities/' + cid + '/triaged_status', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ status: status})                
-            });
-        }
-        */
-        // Select all checkboxes when the "Select All" checkbox is checked
-        document.getElementById("coverity-select-all").addEventListener("change", function() {
-            var checkboxes = document.querySelectorAll('.coverity-checkbox');
-            for (var i=0; i < checkboxes.length; i++) {
-                checkboxes[i].checked = this.checked;
-            }
+        document.getElementById("blackduck-select-all").addEventListener("change", function () {
+            document.querySelectorAll(".blackduck-checkbox").forEach(checkbox => checkbox.checked = this.checked);
         });
-
-        document.getElementById("blackduck-select-all").addEventListener("change", function() {
-            var checkboxes = document.querySelectorAll('.blackduck-checkbox');
-            for (var i=0; i < checkboxes.length; i++) {
-                checkboxes[i].checked = this.checked;
-            }
-        });
-
     </script>
 {% endblock %}
