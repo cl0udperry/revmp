@@ -20,6 +20,6 @@
 
 {% macro delta(comparison) -%}
 {%- if comparison.baseline -%}
-<span class="plus">+{{ comparison.new|length }} new</span> · <span class="minus">−{{ comparison.fixed|length }} fixed</span> · {{ comparison.carried|length }} carried
+<span class="plus">+{{ comparison.new|length }} new</span> · <span class="minus">−{{ comparison.fixed|length }} no longer open</span> · {{ comparison.carried|length }} carried
 {%- else -%}first scan, nothing to compare with{%- endif -%}
 {%- endmacro %}

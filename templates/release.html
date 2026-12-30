@@ -15,16 +15,20 @@
     </div>
     {% if f.comment %}<div class="note">“{{ f.comment }}”</div>{% endif %}
     {% if editable and f.source == 'Black Duck' %}
+    {% if triage_enabled and not f.target_id %}
+    <div class="meta">No unique component version. Rescan or triage in Black Duck.</div>
+    {% else %}
     <details class="triage">
       <summary>Triage</summary>
-      <form class="triage-form" data-bdsa="{{ f.bdsa_id }}">
-        <select name="status" {% if not triage_enabled %}disabled{% endif %} aria-label="Remediation status for {{ f.ident }}">
+      <form class="triage-form" data-bdsa="{{ f.bdsa_id }}" data-component="{{ f.title }}" data-target="{{ f.target_id }}">
+        <select name="status" {% if not triage_enabled %}disabled{% endif %} aria-label="Remediation status for {{ f.ident }} in {{ f.title }}">
           {% for s in remediation_statuses %}<option value="{{ s }}" {% if s == f.status %}selected{% endif %}>{{ s|replace('_', ' ')|lower }}</option>{% endfor %}
         </select>
-        <input type="text" name="comment" value="{{ f.comment }}" placeholder="Why? Saved to Black Duck" {% if not triage_enabled %}disabled{% endif %} aria-label="Comment for {{ f.ident }}">
+        <input type="text" name="comment" value="{{ f.comment }}" placeholder="Why? Saved to Black Duck" {% if not triage_enabled %}disabled{% endif %} aria-label="Comment for {{ f.ident }} in {{ f.title }}">
         <div><button type="submit" {% if not triage_enabled %}disabled{% endif %}>Save to Black Duck</button> <span class="error" role="status"></span></div>
       </form>
     </details>
+    {% endif %}
     {% endif %}
   </div>
 </div>
@@ -41,7 +45,7 @@
   <div class="crumb"><a href="{{ url_for('list_applications') }}">Releases</a> / <a href="{{ url_for('list_commits', app_uuid=application.uuid) }}">{{ application.name }}</a> / <span class="mono">{{ commit.bitbucket_commit_id|short }}</span></div>
   <h1>{{ application.name }} · <span class="mono">{{ commit.release_name }}</span></h1>
   <p class="lede">
-    {{ commit.status }}, scanned {{ commit.commit_date.strftime('%d %b %Y, %H:%M') }}.
+    {{ commit.status }}, release date {{ commit.commit_date.strftime('%d %b %Y, %H:%M') }} UTC.
     {% if comparison.baseline %}
       Compared with <a href="{{ url_for('get_vulnerabilities', app_uuid=application.uuid, bitbucket_commit_id=comparison.baseline.bitbucket_commit_id) }}">{{ comparison.baseline.release_name }}</a>{% if comparison.baseline.status == 'In Production' %}, which is in production{% else %}, the release before it{% endif %}.
     {% else %}
@@ -64,7 +68,7 @@
   <div class="board">
     {{ column('new', 'New', comparison.new, 'Open here, not open in ' ~ comparison.baseline.release_name.split('/')[0]) }}
     {{ column('carried', 'Carried over', comparison.carried, 'Still open from ' ~ comparison.baseline.release_name.split('/')[0]) }}
-    {{ column('fixed', 'Fixed', comparison.fixed, 'Open in ' ~ comparison.baseline.release_name.split('/')[0] ~ ', gone or closed here', editable=False) }}
+    {{ column('removed', 'No longer open', comparison.fixed, 'Absent or closed here, including ignored or mitigated findings', editable=False) }}
   </div>
   {% else %}
   <div class="board single">{{ column('carried', 'Open', comparison.open, 'Everything open in this scan') }}</div>
@@ -138,6 +142,7 @@
     event.preventDefault();
     send("/api/blackduck/vulnerabilities/update_remediation_status", {
       application_uuid: release.app, bitbucket_commit_id: release.commit, bdsa_id: form.dataset.bdsa,
+      component_name: form.dataset.component, target_id: form.dataset.target,
       remediationStatus: form.status.value, comment: form.comment.value,
     }, form.querySelector(".error"));
   }));

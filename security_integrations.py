@@ -2,6 +2,8 @@
 
 Credentials and URLs come from config.py. Nothing in here touches the database.
 """
+import hashlib
+import json
 import logging
 import re
 
@@ -16,7 +18,7 @@ BLACKDUCK_PAGE_SIZE = 200
 COVERITY_PAGE_SIZE = 1000
 TIMEOUT_SECONDS = 30
 
-# Worst first. Used when the same vulnerability shows up in more than one component.
+# Worst first when several versions of the same named component are present.
 SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 OPEN_BLACKDUCK_STATUSES = {"NEW", "NEEDS_REVIEW", "REMEDIATION_REQUIRED"}
 
@@ -30,6 +32,10 @@ class IntegrationError(Exception):
 
 class NotConfiguredError(IntegrationError):
     """The environment variables for a tool aren't set."""
+
+
+class AmbiguousComponentError(IntegrationError):
+    """A triage decision must target just one Black Duck item."""
 
 
 def extract_blackduck_uuids(blackduck_url):
@@ -102,12 +108,17 @@ def _worse(a, b):
     return a if rank.get((a or "").upper(), 99) <= rank.get((b or "").upper(), 99) else b
 
 
-def get_blackduck_vulnerabilities(blackduck_url):
-    """Vulnerabilities in a Black Duck project version, one per vulnerability ID.
+def _target_id(item):
+    """Bind triage to this version and write target without putting tool URLs in the page."""
+    version = item.get("componentVersion")
+    href = item.get("_meta", {}).get("href")
+    if not version or not href:
+        return None
+    return hashlib.sha256(json.dumps([version, href]).encode()).hexdigest()
 
-    If a vulnerability affects several components it's stored once, listing every component.
-    It stays open as long as any of those components is still open.
-    """
+
+def get_blackduck_vulnerabilities(blackduck_url):
+    """One finding per advisory and component name, open if any version is open."""
     project_id, version_id = extract_blackduck_uuids(blackduck_url)
     if not project_id:
         raise IntegrationError("Invalid Black Duck URL format")
@@ -125,11 +136,13 @@ def get_blackduck_vulnerabilities(blackduck_url):
             if component_url not in upgrade_versions:
                 upgrade_versions[component_url] = get_blackduck_upgrade_version(component_url, headers)
 
-            found = vulnerabilities.get(bdsa_id)
+            key = bdsa_id, item["componentName"]
+            found = vulnerabilities.get(key)
             if found is None:
-                vulnerabilities[bdsa_id] = {
+                vulnerabilities[key] = {
                     "bdsa_id": bdsa_id,
-                    "components": [item["componentName"]],
+                    "component_name": item["componentName"],
+                    "target_id": _target_id(item),
                     "severity": vulnerability.get("severity"),
                     "remediationStatus": status,
                     "comment": vulnerability.get("remediationComment"),
@@ -137,8 +150,10 @@ def get_blackduck_vulnerabilities(blackduck_url):
                 }
                 continue
 
-            found["components"].append(item["componentName"])
+            found["target_id"] = None  # Multiple live records share this display name.
             found["severity"] = _worse(found["severity"], vulnerability.get("severity"))
+            if found["recommended_version"] != upgrade_versions[component_url]:
+                found["recommended_version"] = None
             if status in OPEN_BLACKDUCK_STATUSES and found["remediationStatus"] not in OPEN_BLACKDUCK_STATUSES:
                 found["remediationStatus"] = status
                 found["comment"] = vulnerability.get("remediationComment")
@@ -147,39 +162,36 @@ def get_blackduck_vulnerabilities(blackduck_url):
         raise IntegrationError("Could not retrieve vulnerabilities from Black Duck") from error
 
     logger.info("Found %d vulnerabilities in Black Duck version %s", len(vulnerabilities), version_id)
-    for found in vulnerabilities.values():
-        found["component_name"] = ", ".join(dict.fromkeys(found.pop("components")))
     return list(vulnerabilities.values())
 
 
-def update_blackduck_remediation(project_id, version_id, bdsa_id, status, comment):
-    """Write a triage decision to every component affected by this vulnerability.
-
-    Returns how many components were updated (0 if Black Duck doesn't list the vulnerability).
-    """
-    updated = 0
+def update_blackduck_remediation(project_id, version_id, bdsa_id, status, comment, component_name, target_id):
+    """Resolve one live BOM item before making any change, even for older clients."""
     try:
         headers = blackduck_headers()
         matching = [
             item
             for item in get_blackduck_bom_items(project_id, version_id, headers)
             if item["vulnerabilityWithRemediation"]["vulnerabilityName"] == bdsa_id
+            and (component_name is None or item["componentName"] == component_name)
         ]
-        for item in matching:
-            response = requests.put(
-                item["_meta"]["href"],
-                headers={**headers, "Content-Type": BLACKDUCK_BOM_MEDIA_TYPE},
-                json={"remediationStatus": status, "comment": comment},
-                timeout=TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            updated += 1
-    except NotConfiguredError:
-        raise
+        if not matching:
+            return 0
+        if len(matching) > 1:
+            raise AmbiguousComponentError("Multiple items match. Triage this component in Black Duck.")
+        if not target_id or _target_id(matching[0]) != target_id:
+            raise AmbiguousComponentError("The Black Duck target changed. Rescan before triage.")
+        response = requests.put(
+            matching[0]["_meta"]["href"],
+            headers={**headers, "Content-Type": BLACKDUCK_BOM_MEDIA_TYPE},
+            json={"remediationStatus": status, "comment": comment},
+            timeout=TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
     except (requests.RequestException, KeyError, ValueError) as error:
         logger.error("Black Duck remediation update failed: %r", error)
-        raise IntegrationError(f"Black Duck update failed after {updated} change(s)") from error
-    return updated
+        raise IntegrationError("Black Duck update failed") from error
+    return 1
 
 
 def get_coverity_vulnerabilities(snapshot_id):

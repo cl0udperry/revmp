@@ -10,12 +10,13 @@ import subprocess
 import sys
 import threading
 from contextlib import closing
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -28,7 +29,7 @@ import models
 import releases
 import security_integrations
 import seed
-from database import Base, get_db
+from database import Base, get_db, initialise_database
 from main import app
 
 BOM = "application/vnd.blackducksoftware.bill-of-materials-6+json"
@@ -191,12 +192,13 @@ def add_other_app(client, name="Other App", commit_id="zzz999"):
 def test_imports_findings_from_both_tools(client, tools):
     response = client.put("/process-security-data/", json=SCAN)
     assert response.status_code == 200, response.text
-    # BDSA-1 is in two components but counts once; IGNORED and Fixed findings don't count
-    assert counts(response) == [1, 2, 0, 1]
+    # Each affected component counts separately. IGNORED and Fixed findings are closed.
+    assert counts(response) == [2, 2, 0, 1]
     with client.db() as db:
-        assert db.query(models.BlackduckVulnerability).count() == 3
-        log4j = db.query(models.BlackduckVulnerability).filter_by(bdsa_id="BDSA-1").one()
-        assert log4j.component_name == "log4j, shaded-log4j"
+        assert db.query(models.BlackduckVulnerability).count() == 4
+        affected = db.query(models.BlackduckVulnerability).filter_by(bdsa_id="BDSA-1")
+        assert {item.component_name for item in affected} == {"log4j", "shaded-log4j"}
+        log4j = affected.filter_by(component_name="log4j").one()
         assert log4j.recommended_version == "2.17.1"
         assert {row.cid for row in db.query(models.CoverityVulnerability)} == {10, 11}
 
@@ -217,7 +219,7 @@ def test_failed_rescan_keeps_old_findings(client, tools):
     tools["coverity_down"] = True
     assert client.put("/process-security-data/", json=SCAN).status_code == 502
     with client.db() as db:
-        assert db.query(models.BlackduckVulnerability).count() == 3
+        assert db.query(models.BlackduckVulnerability).count() == 4
         assert db.query(models.CoverityVulnerability).count() == 2
 
 
@@ -279,17 +281,38 @@ def test_triage_is_written_to_blackduck(client, tools):
         assert db.query(models.CoverityVulnerability).count() == 2
 
 
-def test_triage_applies_to_every_affected_component(client, tools):
+def test_triage_requires_a_component_when_an_advisory_is_shared(client, tools):
     client.put("/process-security-data/", json=SCAN)
-    response = client.put(TRIAGE_URL, json={**TRIAGE, "bdsa_id": "BDSA-1", "remediationStatus": "PATCHED"})
-    assert response.json()["updated"] == 2
-    assert {item["vulnerabilityWithRemediation"]["remediationStatus"] for item in tools["bom"] if item["componentName"].endswith("log4j")} == {"PATCHED"}
+    body = {**TRIAGE, "bdsa_id": "BDSA-1", "remediationStatus": "PATCHED"}
+    affected = [item for item in tools["bom"] if item["componentName"].endswith("log4j")]
+    assert client.put(TRIAGE_URL, json=body).status_code == 409
+    assert all(item["vulnerabilityWithRemediation"]["remediationStatus"] == "NEW" for item in affected)
+
+    page = client.get("/applications/proj-1/commits/abc123/vulnerabilities", headers=HTML).text
+    for item in affected:
+        assert f'data-bdsa="BDSA-1" data-component="{item["componentName"]}"' in page
+    assert "component_name: form.dataset.component" in page
+    assert "target_id: form.dataset.target" in page
+    with client.db() as db:
+        target = db.query(models.BlackduckVulnerability).filter_by(
+            bdsa_id="BDSA-1", component_name="log4j"
+        ).one().target_id
+    assert target and f'data-component="log4j" data-target="{target}"' in page
+    response = client.put(TRIAGE_URL, json={**body, "component_name": "log4j", "target_id": target})
+    assert response.status_code == 200, response.text
+    assert response.json()["updated"] == 1
+    statuses = {item["componentName"]: item["vulnerabilityWithRemediation"]["remediationStatus"]
+                for item in affected}
+    assert statuses == {"log4j": "PATCHED", "shaded-log4j": "NEW"}
+    with client.db() as db:
+        records = db.query(models.BlackduckVulnerability).filter_by(bdsa_id="BDSA-1")
+        assert {row.component_name: row.remediation_status for row in records} == statuses
 
 
 def test_findings_still_needing_work_are_counted(client, tools):
     client.put("/process-security-data/", json=SCAN)
     client.put(TRIAGE_URL, json={**TRIAGE, "remediationStatus": "NEEDS_REVIEW"})
-    assert counts(client.put("/process-security-data/", json=SCAN)) == [1, 2, 0, 1]
+    assert counts(client.put("/process-security-data/", json=SCAN)) == [2, 2, 0, 1]
 
 
 def test_triage_rejects_unknown_values(client, tools):
@@ -340,7 +363,7 @@ def run_seed(path):
     return subprocess.run(
         [sys.executable, os.path.join(ROOT, "seed.py")],
         env={**os.environ, "REVMP_DATABASE_URL": f"sqlite:///{path.as_posix()}?token=demo-only"},
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     )
 
 
@@ -388,7 +411,7 @@ def demo_ids(client, name):
 
 
 def test_development_release_is_compared_with_production(demo):
-    app_uuid, commits = demo_ids(demo, "payments-api")
+    app_uuid, _ = demo_ids(demo, "payments-api")
     with demo.db() as db:
         history = releases.lane_for(db, db.query(models.Application).filter_by(uuid=app_uuid).one())
         comparison = history.comparison
@@ -403,7 +426,7 @@ def test_development_release_is_compared_with_production(demo):
 
 
 def test_older_releases_are_compared_with_the_one_before(demo):
-    app_uuid, commits = demo_ids(demo, "payments-api")
+    app_uuid, _ = demo_ids(demo, "payments-api")
     with demo.db() as db:
         history = releases.lane_for(db, db.query(models.Application).filter_by(uuid=app_uuid).one()).commits
         feb = next(c for c in history if c.release_name.startswith("2025_Feb"))
@@ -425,6 +448,11 @@ def test_every_page_renders_with_the_demo_data(demo):
     app_uuid, commits = demo_ids(demo, "payments-api")
     page = demo.get(f"/applications/{app_uuid}/commits/{commits['2025_May_SG']}/vulnerabilities", headers=HTML).text
     assert "commons-fileupload" in page and "<b>2 high</b>" in page
+    assert "<h2>No longer open</h2>" in page and "<h2>Fixed</h2>" not in page
+    overview = demo.get("/applications/", headers=HTML).text
+    history = demo.get(f"/applications/{app_uuid}/commits/", headers=HTML).text
+    for html in (overview, history):
+        assert "2 no longer open" in html and "2 fixed" not in html
 
 
 def test_missing_pages_get_an_html_error_and_the_api_gets_json(client):
@@ -446,7 +474,6 @@ def test_application_without_scans_shows_an_empty_page(client):
 
 def make_app(client, name, releases_and_findings):
     """releases_and_findings: [(status, day, [(cid, severity)])], oldest first."""
-    from datetime import datetime
     with client.db() as db:
         db.add(models.Application(uuid=name, name=name))
         for i, (status, day, findings) in enumerate(releases_and_findings):
@@ -491,3 +518,135 @@ def test_older_release_page_explains_it_is_older_than_production(demo):
 def test_triaged_coverity_issues_are_still_imported(client, tools):
     tools["issues"].append({"cid": "13", "displayImpact": "Medium", "displayType": "XXE", "status": "Triaged"})
     assert counts(client.put("/process-security-data/", json=SCAN))[2] == 1
+
+
+# ---------- Release ordering, component identity and upgrades ----------
+
+def scan(client, identifier, timestamp=None):
+    body = {**SCAN, "bitbucket_commit_id": identifier}
+    if timestamp is not None:
+        body["commit_date"] = timestamp
+    return client.put("/process-security-data/", json=body)
+
+
+def scanned_lane(db):
+    app = db.query(models.Application).filter_by(uuid="proj-1").one()
+    return releases.lane_for(db, app)
+
+
+def test_late_scan_uses_event_time_even_across_time_zones(client, tools):
+    assert scan(client, "live", "2026-10-01T10:00:00Z").status_code == 200
+    assert client.put("/applications/proj-1/commits/live/status", json={"status": "In Production"}).is_success
+    assert scan(client, "older", "2026-10-01T17:00:00+08:00").status_code == 200
+    # A rescan without a timestamp must leave the ordering intact.
+    assert scan(client, "older").status_code == 200
+    with client.db() as db:
+        history = scanned_lane(db)
+        assert history.development is None
+        assert history.commits[1].commit_date == datetime(2026, 10, 1, 9)
+        assert releases.compare(history.commits, history.production).baseline is history.commits[1]
+    commits = client.get("/api/applications/proj-1").json()["commits"]
+    assert [c["bitbucket_commit_id"] for c in commits] == ["live", "older"]
+    assert commits[1]["commit_date"] == "2026-10-01T09:00:00Z"
+
+
+def test_rescan_can_correct_an_import_date_only_on_success(client, tools):
+    assert scan(client, "abc123").is_success
+    assert scan(client, "abc123", "2025-01-01T00:00:00Z").is_success
+    tools["coverity_down"] = True
+    assert scan(client, "abc123", "2026-01-01T00:00:00Z").status_code == 502
+    with client.db() as db:
+        assert scanned_lane(db).development.commit_date == datetime(2025, 1, 1)
+
+
+@pytest.mark.parametrize("timestamp", ["2025-01-01T00:00:00", "0001-01-01T00:00:00+08:00"])
+def test_timestamp_requires_an_offset_and_valid_utc_time(client, timestamp):
+    assert scan(client, "abc123", timestamp).status_code == 422
+
+
+def test_new_component_is_visible_even_when_the_advisory_is_unchanged(client, tools):
+    assert scan(client, "live", "2025-01-01T00:00:00Z").is_success
+    assert client.put("/applications/proj-1/commits/live/status", json={"status": "In Production"}).is_success
+    tools["bom"][2] = bom_item(config.blackduckBaseUrl, "another-library", "BDSA-1", "HIGH")
+    assert scan(client, "rc", "2025-02-01T00:00:00Z").is_success
+    with client.db() as db:
+        diff = scanned_lane(db).comparison
+        assert [(f.ident, f.title) for f in diff.new] == [("BDSA-1", "another-library")]
+        assert [f.title for f in diff.fixed] == ["shaded-log4j"]
+        assert [f.title for f in diff.carried if f.ident == "BDSA-1"] == ["log4j"]
+        assert diff.new[0].since is diff.release
+        assert diff.new[0].severity == "High"
+
+
+def test_ambiguous_or_stale_component_cannot_change_a_different_target(client, tools):
+    assert scan(client, "abc123").is_success
+    assert client.put(TRIAGE_URL, json={**TRIAGE, "component_name": "missing"}).status_code == 404
+    duplicate = bom_item(config.blackduckBaseUrl, "spring", "BDSA-2", "HIGH")
+    duplicate["componentVersion"] += "0"
+    tools["bom"].append(duplicate)
+    assert client.put(TRIAGE_URL, json={**TRIAGE, "component_name": "spring"}).status_code == 409
+    assert all(item["vulnerabilityWithRemediation"]["remediationStatus"] == "NEW"
+               for item in tools["bom"] if item["componentName"] == "spring")
+
+
+def test_changed_version_is_blocked_both_before_and_after_rescan(client, tools):
+    assert scan(client, "abc123").is_success
+    with client.db() as db:
+        initial = db.query(models.BlackduckVulnerability).filter_by(component_name="spring").one().target_id
+    form = {**TRIAGE, "component_name": "spring", "target_id": initial}
+    remote = tools["bom"][1]
+    remote["componentVersion"] += "0"
+    assert client.put(TRIAGE_URL, json=form).status_code == 409
+    assert scan(client, "abc123").is_success
+    assert client.put(TRIAGE_URL, json=form).status_code == 409
+    assert remote["vulnerabilityWithRemediation"]["remediationStatus"] == "NEW"
+    with client.db() as db:
+        current = db.query(models.BlackduckVulnerability).filter_by(component_name="spring").one().target_id
+    assert client.put(TRIAGE_URL, json={**form, "target_id": current}).is_success
+    assert remote["vulnerabilityWithRemediation"]["remediationStatus"] == "MITIGATED"
+
+
+def test_missing_version_never_authorises_a_write(client, tools):
+    del tools["bom"][1]["componentVersion"]
+    assert scan(client, "abc123").is_success
+    assert client.put(TRIAGE_URL, json=TRIAGE).status_code == 409
+    assert tools["bom"][1]["vulnerabilityWithRemediation"]["remediationStatus"] == "NEW"
+
+
+def test_legacy_database_is_copied_once_without_destroying_original_data(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""
+            CREATE TABLE blackduck_vulnerabilities (
+                id INTEGER PRIMARY KEY, application_uuid TEXT, bitbucket_commit_id TEXT, bdsa_id TEXT,
+                component_name TEXT, severity TEXT, recommended_version TEXT, remediation_status TEXT,
+                security_comment TEXT, UNIQUE (application_uuid, bitbucket_commit_id, bdsa_id)
+            )
+        """)
+        conn.exec_driver_sql("""
+            INSERT INTO blackduck_vulnerabilities VALUES
+              (1, 'proj-1', 'abc', 'BDSA-1', 'one, two', 'High', '1.1', 'NEW', 'pending')
+        """)
+    initialise_database(engine)
+    initialise_database(engine)
+    with engine.connect() as conn:
+        assert "blackduck_vulnerabilities" in inspect(conn).get_table_names()
+        assert conn.exec_driver_sql("SELECT component_name FROM blackduck_vulnerabilities").scalar() == "one, two"
+        finding = models.BlackduckVulnerability
+        assert set(conn.execute(select(finding.component_name, finding.security_comment))) == {
+            ("one", "pending"), ("two", "pending")
+        }
+    engine.dispose()
+
+
+def test_failed_sqlite_migration_can_be_retried(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'incomplete.db'}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE blackduck_vulnerabilities (id INTEGER PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO blackduck_vulnerabilities VALUES (1)")
+    with pytest.raises(KeyError):
+        initialise_database(engine)
+    with engine.connect() as conn:
+        assert inspect(conn).get_table_names() == ["blackduck_vulnerabilities"]
+        assert conn.exec_driver_sql("SELECT id FROM blackduck_vulnerabilities").scalar() == 1
+    engine.dispose()

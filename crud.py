@@ -1,5 +1,6 @@
 """Reads and writes for applications, commits and stored findings."""
 import logging
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
@@ -31,13 +32,15 @@ def create_application(db: Session, uuid: str, name: str):
     return application
 
 
-def create_commit(db: Session, application_uuid: str, bitbucket_commit_id: str, release_name: str, version_id: str):
+def create_commit(db: Session, application_uuid: str, bitbucket_commit_id: str, release_name: str,
+                  version_id: str, commit_date: datetime | None = None):
     commit = Commit(
         application_uuid=application_uuid,
         bitbucket_commit_id=bitbucket_commit_id,
         release_name=release_name,
         status="In Development",
         version_id=version_id,
+        commit_date=commit_date,
     )
     db.add(commit)
     db.commit()
@@ -88,6 +91,7 @@ def store_blackduck_vulnerabilities(db: Session, commit: Commit, vulnerabilities
             bitbucket_commit_id=commit.bitbucket_commit_id,
             bdsa_id=vuln["bdsa_id"],
             component_name=vuln["component_name"],
+            target_id=vuln.get("target_id"),
             severity=(vuln.get("severity") or "UNKNOWN").title(),
             recommended_version=vuln.get("recommended_version"),
             remediation_status=vuln.get("remediationStatus") or "NEW",

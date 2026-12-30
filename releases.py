@@ -1,7 +1,7 @@
 """Turns stored findings into what the pages show: open counts per release and the
 difference between a release and the one it's compared with.
 
-A finding is matched between releases by its Black Duck vulnerability ID or its Coverity CID.
+Match Black Duck findings by advisory and component, and Coverity findings by CID.
 """
 from dataclasses import dataclass, field
 
@@ -29,11 +29,17 @@ class Finding:
     is_open: bool
     comment: str = ""
     bdsa_id: str = ""
+    target_id: str = ""
     since: object = None  # The earliest release this finding was open in, filled in by compare()
 
     @property
     def rank(self):
         return SEVERITY_RANK.get(self.severity, len(SEVERITIES))
+
+    @property
+    def identity(self):
+        # A Coverity checker name may change without the CID changing.
+        return self.key, self.title if self.source == "Black Duck" else None
 
 
 @dataclass
@@ -96,6 +102,7 @@ def findings_for(commit):
             is_open=status in OPEN_BLACKDUCK,
             comment=vuln.security_comment or "",
             bdsa_id=vuln.bdsa_id,
+            target_id=vuln.target_id or "",
         ))
     for vuln in commit.coverity_vulnerabilities:
         findings.append(Finding(
@@ -108,7 +115,7 @@ def findings_for(commit):
             status=vuln.status,
             is_open=(vuln.status or "").lower() in OPEN_COVERITY,
         ))
-    return sorted(findings, key=lambda f: (f.rank, f.source, f.ident))
+    return sorted(findings, key=lambda f: (f.rank, f.source, f.ident, f.title))
 
 
 def counts_for(commit):
@@ -130,7 +137,7 @@ def baseline_for(commits, release):
 
 
 def compare(commits, release):
-    """New, carried over and fixed findings for a release. commits must be newest first."""
+    """New, carried over and no longer open findings, with commits ordered newest first."""
     baseline = baseline_for(commits, release)
     current = findings_for(release)
     result = Comparison(release=release, baseline=baseline)
@@ -138,24 +145,22 @@ def compare(commits, release):
     still_open = [f for f in current if f.is_open]
 
     first_seen = {}
-    for commit in reversed(commits):  # Oldest first
-        if commit.commit_date and release.commit_date and commit.commit_date > release.commit_date:
-            continue
+    for commit in reversed(commits[commits.index(release):]):  # Oldest through this release
         for finding in findings_for(commit):
             if finding.is_open:
-                first_seen.setdefault(finding.key, commit)
+                first_seen.setdefault(finding.identity, commit)
     for finding in still_open:
-        finding.since = first_seen.get(finding.key)
+        finding.since = first_seen.get(finding.identity)
 
     if baseline is None:
         result.open = still_open
         return result
 
-    before = {f.key: f for f in findings_for(baseline) if f.is_open}
-    result.new = [f for f in still_open if f.key not in before]
-    result.carried = [f for f in still_open if f.key in before]
-    now = {f.key for f in still_open}
-    result.fixed = sorted((f for k, f in before.items() if k not in now), key=lambda f: (f.rank, f.ident))
+    before = {f.identity: f for f in findings_for(baseline) if f.is_open}
+    result.new = [f for f in still_open if f.identity not in before]
+    result.carried = [f for f in still_open if f.identity in before]
+    now = {f.identity for f in still_open}
+    result.fixed = [f for key, f in before.items() if key not in now]
     return result
 
 
@@ -190,7 +195,7 @@ class Lane:
             n = len(self.comparison.new)
             return f"{n} new medium or low finding{'s' if n != 1 else ''} waiting to ship", "neutral"
         if self.comparison.fixed:
-            return f"Next release fixes {len(self.comparison.fixed)}", "good"
+            return f"{len(self.comparison.fixed)} no longer open in the next release", "neutral"
         return "Nothing new waiting to ship", "neutral"
 
 

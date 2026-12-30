@@ -20,7 +20,7 @@
     <div class="entry {{ c.status|replace(' ', '-') }}{% if c.status == 'In Production' %} production{% endif %}">
       <div>
         <div class="rel"><a href="{{ url_for('get_vulnerabilities', app_uuid=application.uuid, bitbucket_commit_id=c.bitbucket_commit_id) }}">{{ c.release_name }}</a></div>
-        <div class="sub"><span class="mono">{{ c.bitbucket_commit_id|short }}</span> · scanned {{ c.commit_date.strftime('%d %b %Y') }}</div>
+        <div class="sub"><span class="mono">{{ c.bitbucket_commit_id|short }}</span> · release date {{ c.commit_date.strftime('%d %b %Y') }}</div>
         <div class="state {{ c.status|replace(' ', '-') }}">{{ c.status }}</div>
       </div>
       <div>{{ tally(row.counts, new_counts=row.comparison.new|counts_of if row.comparison.baseline else None) }}</div>

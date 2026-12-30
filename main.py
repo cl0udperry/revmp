@@ -1,6 +1,7 @@
 import logging
 import os
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
@@ -15,15 +16,20 @@ import crud
 import releases
 import schemas
 import security_integrations
-from database import ROOT, Base, engine, get_db
-from security_integrations import IntegrationError, NotConfiguredError
+from database import ROOT, engine, get_db, initialise_database
+from security_integrations import (
+    AmbiguousComponentError,
+    IntegrationError,
+    NotConfiguredError,
+)
 
 logger = logging.getLogger(__name__)
+DatabaseSession = Annotated[Session, Depends(get_db)]
 
 
 @asynccontextmanager
 async def lifespan(app):
-    Base.metadata.create_all(bind=engine)
+    initialise_database(engine)
     yield
 
 
@@ -70,7 +76,7 @@ def home():
 
 
 @app.get("/applications/", response_class=HTMLResponse)
-def list_applications(request: Request, db: Session = Depends(get_db)):
+def list_applications(request: Request, db: DatabaseSession):
     lanes = sorted((releases.lane_for(db, a) for a in crud.get_all_applications(db)), key=releases.sort_key)
     in_production = sum((lane.production_counts for lane in lanes), releases.Counts())
     apps_with = {
@@ -91,7 +97,7 @@ def application_page(app_uuid: str):
 
 
 @app.get("/applications/{app_uuid}/commits/", response_class=HTMLResponse)
-def list_commits(app_uuid: str, request: Request, db: Session = Depends(get_db)):
+def list_commits(app_uuid: str, request: Request, db: DatabaseSession):
     application = application_or_404(db, app_uuid)
     lane = releases.lane_for(db, application)
     rows = []
@@ -110,7 +116,7 @@ def list_commits(app_uuid: str, request: Request, db: Session = Depends(get_db))
     name="get_vulnerabilities",
     response_class=HTMLResponse,
 )
-def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: str, db: Session = Depends(get_db)):
+def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: str, db: DatabaseSession):
     application = application_or_404(db, app_uuid)
     commit = commit_or_404(db, app_uuid, bitbucket_commit_id)
     commits = crud.get_commits_for_application(db, app_uuid)
@@ -134,14 +140,14 @@ def get_vulnerabilities(request: Request, app_uuid: str, bitbucket_commit_id: st
 # ---------- Actions ----------
 
 @app.put("/applications/{app_uuid}/commits/{bitbucket_commit_id}/status")
-def update_status(request_data: schemas.StatusDataRequest, app_uuid: str, bitbucket_commit_id: str, db: Session = Depends(get_db)):
+def update_status(request_data: schemas.StatusDataRequest, app_uuid: str, bitbucket_commit_id: str, db: DatabaseSession):
     commit = commit_or_404(db, app_uuid, bitbucket_commit_id)
     crud.set_commit_status(db, commit, request_data.status)
     return {"message": "Status updated", "status": commit.status}
 
 
 @app.put("/process-security-data/")
-def process_security_data(request_data: schemas.SecurityDataRequest, db: Session = Depends(get_db)):
+def process_security_data(request_data: schemas.SecurityDataRequest, db: DatabaseSession):
     """Called by the pipeline after a scan: import the findings for one commit."""
     project_id, version_id = security_integrations.extract_blackduck_uuids(request_data.blackduck_url)
     if not project_id:
@@ -159,12 +165,17 @@ def process_security_data(request_data: schemas.SecurityDataRequest, db: Session
         application = crud.create_application(db, project_id, request_data.name)
         created.append(application)
 
+    commit_date = request_data.commit_date.replace(tzinfo=None) if request_data.commit_date else None
     if commit is None:
-        commit = crud.create_commit(db, project_id, request_data.bitbucket_commit_id, request_data.version_name, version_id)
+        commit = crud.create_commit(
+            db, project_id, request_data.bitbucket_commit_id, request_data.version_name, version_id, commit_date
+        )
         created.append(commit)
     else:
         commit.release_name = request_data.version_name
         commit.version_id = version_id
+        if commit_date is not None:
+            commit.commit_date = commit_date
 
     try:
         crud.refresh_security_scan_details(db, commit, request_data.blackduck_url, request_data.snapshot_id)
@@ -193,20 +204,39 @@ def process_security_data(request_data: schemas.SecurityDataRequest, db: Session
 
 
 @app.put("/api/blackduck/vulnerabilities/update_remediation_status")
-def update_remediation_status(request_data: schemas.RemediationUpdateRequest, db: Session = Depends(get_db)):
+def update_remediation_status(request_data: schemas.RemediationUpdateRequest, db: DatabaseSession):
     """Write a triage decision back to Black Duck, then refresh this commit's Black Duck findings."""
     commit = commit_or_404(db, request_data.application_uuid, request_data.bitbucket_commit_id)
+    if not security_integrations.blackduck_configured():
+        raise HTTPException(status_code=503, detail="Black Duck isn't configured: set BLACKDUCK_URL and BLACKDUCK_API_TOKEN")
+    matches = [
+        f for f in commit.blackduck_vulnerabilities
+        if f.bdsa_id == request_data.bdsa_id
+        and (request_data.component_name is None or request_data.component_name == f.component_name)
+    ]
+    if not matches:
+        raise HTTPException(status_code=404, detail="No matching finding in this scan")
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail="Multiple components match. Specify component_name.")
+    target_id = matches[0].target_id
+    if not target_id:
+        raise HTTPException(status_code=409, detail="No unique target. Rescan or triage in Black Duck.")
+    if request_data.target_id is not None and request_data.target_id != target_id:
+        raise HTTPException(status_code=409, detail="The finding changed. Refresh before triage.")
+
     try:
         updated = security_integrations.update_blackduck_remediation(
             commit.application_uuid, commit.version_id, request_data.bdsa_id,
-            request_data.remediationStatus, request_data.comment,
+            request_data.remediationStatus, request_data.comment, request_data.component_name, target_id,
         )
+    except AmbiguousComponentError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except NotConfiguredError as error:
         raise HTTPException(status_code=503, detail=str(error))
     except IntegrationError as error:
         raise HTTPException(status_code=502, detail=str(error))
     if not updated:
-        raise HTTPException(status_code=404, detail="Black Duck doesn't list this vulnerability for this version")
+        raise HTTPException(status_code=404, detail="Black Duck doesn't list this vulnerability for the selected target")
 
     blackduck_url = f"{config.blackduckBaseUrl}/api/projects/{commit.application_uuid}/versions/{commit.version_id}"
     try:
@@ -219,12 +249,12 @@ def update_remediation_status(request_data: schemas.RemediationUpdateRequest, db
 # ---------- JSON ----------
 
 @app.get("/api/applications/{app_uuid}", response_model=schemas.ApplicationResponse)
-def get_application(app_uuid: str, db: Session = Depends(get_db)):
+def get_application(app_uuid: str, db: DatabaseSession):
     return application_or_404(db, app_uuid)
 
 
 @app.get("/api/applications/{app_uuid}/production-commit")
-def get_current_production_commit(app_uuid: str, db: Session = Depends(get_db)):
+def get_current_production_commit(app_uuid: str, db: DatabaseSession):
     application_or_404(db, app_uuid)
     commit = crud.get_production_commit(db, app_uuid)
     return {"bitbucket_commit_id": commit.bitbucket_commit_id if commit else None}

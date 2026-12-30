@@ -108,7 +108,8 @@ def build(session):
         app_uuid = str(uuid.uuid5(NAMESPACE, name))
         session.add(Application(uuid=app_uuid, name=name))
         for index, (release, scanned, status) in enumerate(data["releases"]):
-            commit_id = hashlib.sha1(f"{name}/{release}".encode()).hexdigest()
+            # Stable Git-style labels for fictional releases only.
+            commit_id = hashlib.sha1(f"{name}/{release}".encode(), usedforsecurity=False).hexdigest()
             session.add(Commit(
                 application_uuid=app_uuid,
                 bitbucket_commit_id=commit_id,

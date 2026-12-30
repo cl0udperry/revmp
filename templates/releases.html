@@ -5,7 +5,7 @@
 
 {% block band %}
   <h1>Releases</h1>
-  <p class="lede">For each application: the release it replaced, the one in production and the newest one in development. The arrow before development shows what that release would add and fix if it went to production.</p>
+  <p class="lede">Compare the newest development release with production. Each arrow shows how the set of open findings changes. A finding can drop out because it was resolved, dismissed or absent from the scan.</p>
   <div class="exposure">
     <div class="figures">
       {% for severity in severities %}{% set n = in_production[severity|lower] %}
@@ -52,7 +52,7 @@
 
       <div class="link">
         {% if lane.comparison and lane.comparison.baseline and lane.production %}
-          <span><span class="plus">+{{ lane.comparison.new|length }} new</span><br><span class="minus">−{{ lane.comparison.fixed|length }} fixed</span></span>
+          <span><span class="plus">+{{ lane.comparison.new|length }} new</span><br><span class="minus">−{{ lane.comparison.fixed|length }} no longer open</span></span>
         {% else %}<span>next</span>{% endif %}
       </div>
 

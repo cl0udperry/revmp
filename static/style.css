@@ -95,7 +95,7 @@ a.stop:hover { background: var(--teal-wash); }
 .link::after { content: ""; position: absolute; right: -1px; top: calc(50% - 5px); border: 5px solid transparent; border-left: 7px solid var(--teal); border-right: 0; }
 .link span { background: var(--panel); position: relative; z-index: 1; padding: 2px 6px; line-height: 1.35; }
 .link .plus { color: var(--critical); font-weight: 600; }
-.link .minus { color: var(--good); font-weight: 600; }
+.link .minus { color: var(--muted); font-weight: 600; }
 
 /* Release history: a vertical rail */
 .history { position: relative; margin-left: 10px; }
@@ -114,7 +114,7 @@ a.stop:hover { background: var(--teal-wash); }
 .state.Archived { color: var(--faint); }
 .delta { font-size: 13px; color: var(--muted); }
 .delta .plus { color: var(--critical); font-weight: 600; }
-.delta .minus { color: var(--good); font-weight: 600; }
+.delta .minus { color: var(--muted); font-weight: 600; }
 
 /* Release page: three columns of findings */
 .board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; align-items: start; }
@@ -123,7 +123,7 @@ a.stop:hover { background: var(--teal-wash); }
 .col > header { padding: 12px 16px; border-bottom: 1px solid var(--line); border-top: 4px solid var(--faint); display: flex; justify-content: space-between; align-items: baseline; }
 .col.new > header { border-top-color: var(--critical); }
 .col.carried > header { border-top-color: var(--teal); }
-.col.fixed > header { border-top-color: var(--good); }
+.col.removed > header { border-top-color: var(--muted); }
 .col > header h2 { font-size: 15px; margin: 0; }
 .col > header .n { font: 600 20px var(--mono); }
 .col > header p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
@@ -142,7 +142,7 @@ a.stop:hover { background: var(--teal-wash); }
 .finding .title { font-weight: 500; }
 .finding .meta { font-size: 12.5px; color: var(--muted); }
 .finding .note { font-size: 12.5px; color: var(--teal-ink); margin-top: 4px; }
-.col.fixed .title { text-decoration: line-through; text-decoration-color: var(--faint); color: var(--muted); }
+.col.removed .title { color: var(--muted); }
 details.triage { margin-top: 6px; font-size: 13px; }
 details.triage summary { color: var(--teal-deep); cursor: pointer; }
 .triage-form { display: grid; gap: 6px; margin-top: 8px; }

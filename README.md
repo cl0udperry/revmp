@@ -1,26 +1,28 @@
 # Re:VMP
 
-A vulnerability dashboard for teams that scan with Coverity (SAST) and Black Duck (SCA).
+Re:VMP compares Coverity and Black Duck findings in a release candidate with the version in production.
 
-When I was doing AppSec at a bank, I kept seeing the same findings in production across several releases, and it was hard to tell what a new release added or fixed. Re:VMP imports both tools' findings for every commit your pipeline scans, keeps track of which release is in production, and compares each new release with it.
+I built it after reviewing the same findings release after release at a bank. The question I wanted to answer was simple. **What would we introduce if we shipped this version?**
 
-It's a personal proof of concept. There's no login yet, so run it locally. [Try the demo](#running-the-demo) without scanner accounts or company data.
+In the `payments-api` demo, both releases have seven open findings. Five carried over, two are no longer open and two new high-severity findings appeared. A total count would hide both new issues.
 
-![Releases page](docs/releases.png)
+[Run the demo](#running-the-demo) locally with sample data. This proof of concept has no login. Keep it on localhost.
+
+![The payments-api release adds two high-severity findings](docs/release.png)
 
 ## What it shows
 
 - **Releases.** For each application, see the last archived release, the one in production and the newest one in development. Each open finding is one block, worst first. Outlined blocks are new since production.
 - **Release history.** See every scanned commit of an application. Releases newer than production are compared with production. Other releases are compared with the previous release, if available.
-- **A release.** Compare new, carried-over and closed findings before promoting a release. The **Fixed** column shows everything open in the baseline that is now absent or closed. That includes ignored and mitigated findings, so the count alone cannot confirm a code fix. With Black Duck configured, saving a triage decision writes it back to Black Duck.
+- **A release.** Compare new, carried-over and closed findings before promoting a release. The **No longer open** column shows everything open in the baseline that is now absent or closed. That includes ignored and mitigated findings, so the count alone cannot confirm a code fix. With Black Duck configured, saving a triage decision writes it back to Black Duck.
 
-![A release compared with production](docs/release.png)
+![Release overview for four sample applications](docs/releases.png)
 
-How findings are matched and counted:
+## Matching and counting findings
 
-- A finding is the same between releases if it has the same Black Duck vulnerability ID or the same Coverity CID.
+- Re:VMP matches Black Duck findings by advisory ID and component name. If the same advisory moves from one component to another, the second component appears as new. Coverity findings match by CID within the application.
 - Black Duck findings marked `NEW`, `NEEDS_REVIEW` or `REMEDIATION_REQUIRED` are open. All other statuses count as closed and appear separately.
-- A vulnerability that affects several components is counted once and stays open until every component is closed. Triage applies to all of them.
+- Each affected component counts separately. Multiple versions with the same component name share a row and remain open if any version is open. Use Black Duck for triage if there is no unique target.
 - Coverity issues that are new or triaged are open. Dismissed and fixed issues aren't imported.
 - Findings without a usable severity (such as Coverity's "Audit") are counted and drawn as hollow blocks.
 - Only one release per application can be in production. Promoting one archives the old one.
@@ -68,19 +70,28 @@ After a scan, send a JSON request to `PUT /process-security-data/` using your pr
 {
   "blackduck_url": "https://blackduck.example/api/projects/project-1/versions/version-1",
   "snapshot_id": 12345,
+  "commit_date": "2025-05-22T06:30:00Z",
   "bitbucket_commit_id": "abc123def456",
   "version_name": "2025_May_SG/main",
   "name": "payments-api"
 }
 ```
 
+Send the commit timestamp in `commit_date` with a time zone so late scans sort correctly. Re:VMP converts it to UTC. If omitted, a new commit uses its first import time and a rescan keeps the previous timestamp. A successful rescan with a timestamp can correct the order.
+
 The import requires a Black Duck project version. Supply a Coverity `snapshot_id` to import both scanners. Omitting it on a rescan leaves any previous Coverity findings for that commit in place. Re:VMP fetches all requested results before replacing the stored findings. If a scanner request fails, the previous results remain available. The full API is at http://127.0.0.1:8000/docs.
+
+## Saving a triage decision
+
+The form sends the component name and an identifier for the scanned Black Duck target. It checks the live target before saving. A shared advisory requires a component selection. Ambiguous or stale targets return a conflict without writing. Refresh the page after rescanning.
+
+**Upgrading an existing database.** Back up the database first. On startup, Re:VMP copies the old Black Duck rows into a new component table once and leaves the original table intact. Earlier releases stored a combined status for each advisory and local import times without a time zone. The copied components inherit that status and old timestamps are treated as UTC. Rescan with `commit_date` to restore exact dates and individual statuses. Migrated rows need a rescan before writeback.
 
 ## Tests
 
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pytest
+python -m pytest -W error
 ```
 
 The tests run against local mock Black Duck and Coverity servers that check credentials, headers and paging. This version hasn't been run against a live Black Duck or Coverity server.
