@@ -5,8 +5,11 @@ The mocks reject requests with the wrong credentials, headers or body, and retur
 import base64
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -332,6 +335,43 @@ def test_unknown_status_is_rejected(client, tools):
 
 
 # ---------- Pages and the demo data ----------
+
+def run_seed(path):
+    return subprocess.run(
+        [sys.executable, os.path.join(ROOT, "seed.py")],
+        env={**os.environ, "REVMP_DATABASE_URL": f"sqlite:///{path.as_posix()}?token=demo-only"},
+        capture_output=True, text=True,
+    )
+
+
+def test_seed_preserves_existing_data_and_keeps_database_url_private(tmp_path):
+    path = tmp_path / "demo.db"
+    first = run_seed(path)
+    assert first.returncode == 0, first.stderr
+    assert "demo-only" not in first.stdout + first.stderr
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*) FROM applications").fetchone() == (4,)
+        db.execute("UPDATE applications SET name = 'local change' WHERE name = 'payments-api'")
+        db.commit()
+
+    second = run_seed(path)
+    assert second.returncode != 0
+    assert "Refusing to seed" in second.stderr
+    assert "demo-only" not in second.stdout + second.stderr
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*) FROM applications WHERE name = 'local change'").fetchone() == (1,)
+
+
+def test_seed_refuses_unrelated_database_before_creating_tables(tmp_path):
+    path = tmp_path / "other.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE unrelated (id INTEGER)")
+    result = run_seed(path)
+    assert result.returncode != 0
+    assert "Refusing to seed" in result.stderr
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [("unrelated",)]
+
 
 @pytest.fixture
 def demo(client):

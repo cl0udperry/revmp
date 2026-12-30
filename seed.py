@@ -1,15 +1,14 @@
-"""Builds the demo database: four made-up applications and their releases.
+"""Load four fictional applications into an empty Re:VMP database.
 
-The Black Duck findings use real public CVEs with the component and fixed version they belong to.
-Applications, releases, triage decisions and Coverity issues are invented.
-
-    python seed.py            # writes sql_app.db (replacing it)
+The CVE IDs are public. Versions, triage decisions and Coverity issues are demo data.
 """
 import hashlib
 import uuid
 from datetime import datetime
 
-from database import Base, SessionLocal, engine
+from sqlalchemy import inspect, select
+
+from database import Base, SessionLocal
 from models import Application, BlackduckVulnerability, Commit, CoverityVulnerability
 
 NAMESPACE = uuid.UUID("6f1c2a40-0000-4000-8000-000000000000")
@@ -135,11 +134,19 @@ def build(session):
 
 
 def main():
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
     with SessionLocal() as session:
+        connection = session.connection()
+        # Allow an empty schema created by the app. Check before creating any tables.
+        for name in inspect(connection).get_table_names():
+            table = Base.metadata.tables.get(name)
+            if table is None or session.scalar(select(1).select_from(table).limit(1)):
+                raise SystemExit(
+                    "Refusing to seed a database with existing data or unrelated tables. "
+                    "Set REVMP_DATABASE_URL to a fresh SQLite file and try again."
+                )
+        Base.metadata.create_all(bind=connection)
         build(session)
-    print(f"Seeded {len(APPS)} applications into {engine.url}")
+    print(f"Seeded {len(APPS)} demo applications.")
 
 
 if __name__ == "__main__":
